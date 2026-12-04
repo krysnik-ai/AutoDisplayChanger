@@ -1,5 +1,6 @@
 //! Windows-only top-level window enumeration. No UI state is accessed here.
 use crate::profiles::{Executable, Window};
+use crate::watcher::WindowSnapshot;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -124,7 +125,7 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
 }
 
 /// Windows enumeration order is topmost first; an API failure is an error, never an empty list.
-pub fn visible_windows() -> windows::core::Result<Vec<Window>> {
+pub fn visible_windows() -> windows::core::Result<WindowSnapshot> {
     // SAFETY: calls take no pointers and merely read the current process/foreground window.
     let (foreground, self_pid) = unsafe {
         (
@@ -146,12 +147,8 @@ pub fn visible_windows() -> windows::core::Result<Vec<Window>> {
             LPARAM((&mut inventory as *mut Inventory).cast::<c_void>() as isize),
         )?;
     }
-    if inventory.incomplete {
-        // An unidentifiable process might be a tracked program. Preserve the current baseline.
-        return Err(windows::core::Error::new(
-            windows::Win32::Foundation::E_FAIL,
-            "Could not identify every visible window process",
-        ));
-    }
-    Ok(inventory.windows)
+    Ok(WindowSnapshot {
+        windows: inventory.windows,
+        complete: !inventory.incomplete,
+    })
 }

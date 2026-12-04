@@ -740,19 +740,12 @@ impl Ui {
             self.error(format!("Не удалось зарегистрировать сочетания для слотов {failed:?}: они могут быть заняты другой программой."));
         }
     }
-    fn preview_target(&mut self, display: String, mode: Mode) -> io::Result<()> {
+    fn apply_target(&mut self, display: String, mode: Mode) -> io::Result<()> {
         if self.config.enabled {
             return Err(io::Error::other(
                 "Сначала отключите автопереключение и дождитесь восстановления режима.",
             ));
         }
-        HOTKEYS_BLOCKED.with(|b| b.set(true));
-        let result = self.preview_target_inner(display, mode);
-        HOTKEYS_BLOCKED.with(|b| b.set(false));
-        result
-    }
-    fn preview_target_inner(&mut self, display: String, mode: Mode) -> io::Result<()> {
-        if message(self.hwnd, "Будет применён выбранный режим. Подтвердите его в течение 15 секунд, иначе программа попытается восстановить прежний. При ошибке может потребоваться ручное восстановление средствами Windows.", MB_YESNO | MB_ICONWARNING) != IDYES { return Ok(()); }
         let reply = self
             .service
             .apply_manual(display, mode)
@@ -760,17 +753,7 @@ impl Ui {
         reply
             .recv()
             .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
-        let keep = message(self.hwnd, "Сохранить новый режим? Если не ответить в течение 15 секунд, программа попытается восстановить прежний.", MB_YESNO | MB_ICONQUESTION) == IDYES;
-        let reply = self
-            .service
-            .confirm_manual(keep)
-            .map_err(io::Error::other)?;
-        reply
-            .recv()
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
-        Ok(())
+            .map_err(io::Error::other)
     }
     fn use_slot(&mut self, index: usize) -> io::Result<()> {
         let slot = self
@@ -779,7 +762,7 @@ impl Ui {
             .get(index)
             .and_then(Clone::clone)
             .ok_or_else(|| io::Error::other("Слот пуст"))?;
-        self.preview_target(slot.display_id, slot.mode)
+        self.apply_target(slot.display_id, slot.mode)
     }
     fn command(&mut self, id: u16, event: u16) -> io::Result<()> {
         if id == ID_DISPLAYS && event as u32 == CBN_SELCHANGE {
@@ -928,7 +911,7 @@ impl Ui {
             }
             ID_APPLY => {
                 let (display, mode) = self.selected_target()?;
-                return self.preview_target(display, mode);
+                return self.apply_target(display, mode);
             }
             id if (ID_SLOT_BASE..ID_SLOT_BASE + PAGE_SIZE as u16).contains(&id) => {
                 let index = self.slot_page * PAGE_SIZE + usize::from(id - ID_SLOT_BASE);

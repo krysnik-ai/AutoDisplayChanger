@@ -23,10 +23,6 @@ enum Command {
         mode: Mode,
         response: Answer,
     },
-    Confirm {
-        keep: bool,
-        response: Answer,
-    },
     Shutdown {
         response: Answer,
         force: bool,
@@ -66,10 +62,6 @@ impl Service {
                 let mut last_error: Option<String> = None;
                 let mut next_poll = Instant::now();
                 loop {
-                    let expiration = watcher.expire_preview(Instant::now());
-                    if let Err(error) = &expiration {
-                        notify(&outgoing, &mut last_error, Some(error));
-                    }
                     let timeout = next_poll.saturating_duration_since(Instant::now());
                     match incoming.recv_timeout(timeout) {
                         Ok(Command::Update {
@@ -92,19 +84,7 @@ impl Service {
                             mode,
                             response,
                         }) => {
-                            let _ = response.send(watcher.preview_manual(
-                                &display,
-                                &mode,
-                                Instant::now() + Duration::from_secs(15),
-                            ));
-                        }
-                        Ok(Command::Confirm { keep, response }) => {
-                            let result = if keep {
-                                watcher.confirm_preview(Instant::now())
-                            } else {
-                                watcher.restore_preview()
-                            };
-                            let _ = response.send(result);
+                            let _ = response.send(watcher.apply_manual(&display, &mode));
                         }
                         Ok(Command::Shutdown { response, force }) => {
                             let result = watcher.shutdown().map_err(|e| e.to_string());
@@ -123,9 +103,7 @@ impl Service {
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             let result = watcher.tick(Instant::now()).map_err(|e| e.to_string());
-                            if expiration.is_ok() {
-                                notify(&outgoing, &mut last_error, result.as_ref().err());
-                            }
+                            notify(&outgoing, &mut last_error, result.as_ref().err());
                             next_poll = Instant::now() + poll;
                         }
                     }
@@ -165,13 +143,6 @@ impl Service {
                 mode,
                 response,
             })
-            .map_err(|_| "watcher has stopped".to_owned())?;
-        Ok(reply)
-    }
-    pub fn confirm_manual(&self, keep: bool) -> Result<Receiver<Result<(), String>>, String> {
-        let (response, reply) = mpsc::channel();
-        self.commands
-            .send(Command::Confirm { keep, response })
             .map_err(|_| "watcher has stopped".to_owned())?;
         Ok(reply)
     }
@@ -260,6 +231,7 @@ fn notify(events: &Sender<Event>, last_error: &mut Option<String>, error: Option
 mod tests {
     use super::*;
     use crate::profiles::{Executable, Mode, Window};
+    use crate::watcher::WindowSnapshot;
     use std::sync::{Arc, Mutex};
 
     struct FakeDisplay {
@@ -287,11 +259,14 @@ mod tests {
     struct FakeWindows;
     impl WindowSource for FakeWindows {
         type Error = &'static str;
-        fn windows(&mut self) -> Result<Vec<Window>, Self::Error> {
-            Ok(vec![Window {
-                executable: Executable::Path(r"C:\game.exe".into()),
-                foreground: true,
-            }])
+        fn windows(&mut self) -> Result<WindowSnapshot, Self::Error> {
+            Ok(WindowSnapshot {
+                windows: vec![Window {
+                    executable: Executable::Path(r"C:\game.exe".into()),
+                    foreground: true,
+                }],
+                complete: true,
+            })
         }
     }
     fn mode(width: u32) -> Mode {
