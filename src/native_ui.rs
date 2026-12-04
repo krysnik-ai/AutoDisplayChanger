@@ -1,0 +1,1407 @@
+//! Win32 GUI boundary. All calls into Win32 are confined to this module.
+use autodisplaychanger::config::{self, Config, ManualSlot, SLOT_COUNT};
+use autodisplaychanger::profiles::{normalized_path, Mode, Rule};
+use autodisplaychanger::service::{Event, Service};
+use autodisplaychanger::tray_behavior::{self, CloseAction, MinimizeAction};
+use autodisplaychanger::windows_autostart;
+use autodisplaychanger::windows_display::{active_displays, supported_modes, ActiveDisplay};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const ID_ENABLE: u16 = 101;
+const ID_DISPLAYS: u16 = 102;
+const ID_MODES: u16 = 103;
+const ID_LIST: u16 = 104;
+const ID_ADD: u16 = 105;
+const ID_EDIT: u16 = 106;
+const ID_TOGGLE: u16 = 107;
+const ID_DELETE: u16 = 108;
+const ID_ABOUT: u16 = 109;
+const ID_REFRESH: u16 = 110;
+const ID_APPLY: u16 = 111;
+const ID_INFO: u16 = 112;
+const ID_CLOSE_TRAY: u16 = 113;
+const ID_MINIMIZE_TRAY: u16 = 114;
+const ID_STARTUP_ADD: u16 = 115;
+const ID_STARTUP_REMOVE: u16 = 116;
+const ID_OVERLAY_SECONDS: u16 = 117;
+const ID_SLOT_BASE: u16 = 120;
+const ID_KEY_BASE: u16 = 130;
+const ID_SLOT_PAGE: u16 = 140;
+const PAGE_SIZE: usize = 4;
+const HOTKEY_BASE: i32 = 200;
+const HOTKEY_INFO: i32 = 300;
+const TIMER_OVERLAY: usize = 2;
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+enum Action {
+    Command(u16, u16),
+    Close,
+    Minimize,
+    Timer,
+    Hotkey(usize),
+    TrayMenu,
+    Open,
+    Exit,
+    TaskbarCreated,
+    ToggleProfiles,
+    ShowInfo,
+}
+thread_local! {
+    static ACTIONS: RefCell<VecDeque<Action>> = const { RefCell::new(VecDeque::new()) };
+    static HOTKEYS_BLOCKED: Cell<bool> = const { Cell::new(false) };
+    static INFO_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static INFO_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let taskbar_message = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_message != 0 && msg == taskbar_message {
+        ACTIONS.with(|q| q.borrow_mut().push_back(Action::TaskbarCreated));
+        return LRESULT(0);
+    }
+    match msg {
+        TRAY_MESSAGE => {
+            let action = match lparam.0 as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(Action::Open),
+                WM_RBUTTONUP | WM_CONTEXTMENU => Some(Action::TrayMenu),
+                _ => None,
+            };
+            if let Some(action) = action {
+                ACTIONS.with(|q| q.borrow_mut().push_back(action));
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            ACTIONS.with(|q| {
+                q.borrow_mut().push_back(Action::Command(
+                    (wparam.0 & 0xffff) as u16,
+                    ((wparam.0 >> 16) & 0xffff) as u16,
+                ))
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_INFO as usize {
+                HOTKEYS_BLOCKED.with(|blocked| {
+                    if !blocked.get() {
+                        ACTIONS.with(|q| q.borrow_mut().push_back(Action::ShowInfo));
+                    }
+                });
+                return LRESULT(0);
+            }
+            let index = (wparam.0 as i32).checked_sub(HOTKEY_BASE);
+            if let Some(index) = index.filter(|i| (0..SLOT_COUNT as i32).contains(i)) {
+                HOTKEYS_BLOCKED.with(|blocked| {
+                    if !blocked.get() {
+                        ACTIONS.with(|q| q.borrow_mut().push_back(Action::Hotkey(index as usize)));
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_OVERLAY {
+                if INFO_DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() >= t)) {
+                    close_info_windows(hwnd);
+                }
+            } else {
+                ACTIONS.with(|q| q.borrow_mut().push_back(Action::Timer));
+            }
+            LRESULT(0)
+        }
+        WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => {
+            ACTIONS.with(|q| q.borrow_mut().push_back(Action::Minimize));
+            // SAFETY: preserve the default system handling for this WM_SIZE message.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            ACTIONS.with(|q| q.borrow_mut().push_back(Action::Close));
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: terminating this window's message loop is valid during WM_DESTROY.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: Windows supplied the arguments for unhandled window messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+fn message(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let text = wide(text);
+    // SAFETY: UTF-16 buffers are NUL-terminated and live throughout the synchronous call.
+    unsafe { MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("AutoDisplayChanger"), flags) }
+}
+pub fn fatal(text: &str) {
+    let _ = message(HWND::default(), text, MB_OK | MB_ICONERROR);
+}
+fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    // SAFETY: all callers use control-specific message IDs and correctly-typed scalar or live pointer arguments.
+    unsafe { SendMessageW(hwnd, msg, WPARAM(wp), LPARAM(lp)).0 }
+}
+fn add_text(hwnd: HWND, msg: u32, value: &str) -> io::Result<()> {
+    let text = wide(value);
+    let result = send(hwnd, msg, 0, text.as_ptr() as isize);
+    if result < 0 {
+        return Err(io::Error::other(
+            "Недостаточно памяти для элемента интерфейса",
+        ));
+    }
+    Ok(())
+}
+fn control(
+    parent: HWND,
+    instance: HINSTANCE,
+    class: PCWSTR,
+    text: &str,
+    id: u16,
+    style: WINDOW_STYLE,
+    rect: (i32, i32, i32, i32),
+) -> windows::core::Result<HWND> {
+    let text = wide(text);
+    // SAFETY: class is a known built-in class, text is NUL-terminated, and parent/instance remain live.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(text.as_ptr()),
+            WS_CHILD | WS_VISIBLE | style,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            parent,
+            HMENU(id as usize as *mut c_void),
+            instance,
+            None,
+        )?
+    };
+    // SAFETY: DEFAULT_GUI_FONT is a shared stock font; WM_SETFONT does not transfer ownership.
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    send(hwnd, WM_SETFONT, font.0 as usize, 1);
+    Ok(hwnd)
+}
+fn choose_files(owner: HWND) -> io::Result<Vec<PathBuf>> {
+    let mut data = vec![0u16; 65536];
+    let filter: Vec<u16> = "Windows programs (*.exe)\0*.exe\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(data.as_mut_ptr()),
+        nMaxFile: data.len() as u32,
+        Flags: OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    // SAFETY: dialog contains live writable buffer and NUL-terminated filter for the synchronous API.
+    if !unsafe { GetOpenFileNameW(&mut dialog).as_bool() } {
+        // SAFETY: no pointer arguments; returns error from the immediately preceding common dialog.
+        let code = unsafe { CommDlgExtendedError() };
+        return if code.0 == 0 {
+            Ok(vec![])
+        } else {
+            Err(io::Error::other(format!(
+                "Диалог выбора файлов: {:?}",
+                code
+            )))
+        };
+    }
+    let chunks: Vec<String> = data
+        .split(|x| *x == 0)
+        .take_while(|x| !x.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    if chunks.len() == 1 {
+        return Ok(vec![PathBuf::from(&chunks[0])]);
+    }
+    if chunks.len() < 2 {
+        return Err(io::Error::other("Пустой результат диалога"));
+    }
+    Ok(chunks[1..]
+        .iter()
+        .map(|name| Path::new(&chunks[0]).join(name))
+        .collect())
+}
+/// Owns the shell registration, not the shared application icon handle.
+struct Tray {
+    data: NOTIFYICONDATAW,
+    active: bool,
+}
+impl Tray {
+    fn new(hwnd: HWND, icon: HICON) -> io::Result<Self> {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY_MESSAGE,
+            hIcon: icon,
+            ..Default::default()
+        };
+        for (dst, src) in data
+            .szTip
+            .iter_mut()
+            .zip("AutoDisplayChanger — экспериментальная версия".encode_utf16())
+        {
+            *dst = src;
+        }
+        let mut tray = Self {
+            data,
+            active: false,
+        };
+        tray.add()?;
+        Ok(tray)
+    }
+    fn add(&mut self) -> io::Result<()> {
+        // SAFETY: data is fully initialized and the window and shared icon are valid.
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) }.as_bool() {
+            self.active = true;
+            Ok(())
+        } else {
+            self.active = false;
+            Err(io::Error::other(
+                "Не удалось создать значок в системном трее",
+            ))
+        }
+    }
+    fn remove(&mut self) {
+        if self.active {
+            // SAFETY: this is the same identity used when adding the icon.
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) };
+            self.active = false;
+        }
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn tray_menu(hwnd: HWND, enabled: bool) -> io::Result<Option<Action>> {
+    // SAFETY: creates a new popup menu which is destroyed below.
+    let menu = unsafe { CreatePopupMenu() }.map_err(io::Error::other)?;
+    let result = (|| -> io::Result<Option<Action>> {
+        // SAFETY: menu is valid; static text is null terminated; menu item IDs are local.
+        unsafe {
+            AppendMenuW(menu, MF_STRING, 1, w!("Открыть AutoDisplayChanger"))
+                .map_err(io::Error::other)?;
+            let label = if enabled {
+                w!("Отключить автопрофили и восстановить режим")
+            } else {
+                w!("Включить автопрофили")
+            };
+            AppendMenuW(menu, MF_STRING, 3, label).map_err(io::Error::other)?;
+            AppendMenuW(menu, MF_STRING, 4, w!("Показать сведения о дисплеях"))
+                .map_err(io::Error::other)?;
+            AppendMenuW(menu, MF_STRING, 2, w!("Выход и восстановление режима"))
+                .map_err(io::Error::other)?;
+            let mut point = POINT::default();
+            GetCursorPos(&mut point).map_err(io::Error::other)?;
+            let _ = SetForegroundWindow(hwnd);
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                None,
+            )
+            .0;
+            Ok(match command {
+                1 => Some(Action::Open),
+                2 => Some(Action::Exit),
+                3 => Some(Action::ToggleProfiles),
+                4 => Some(Action::ShowInfo),
+                _ => None,
+            })
+        }
+    })();
+    // SAFETY: menu was allocated by CreatePopupMenu and no longer in use.
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    result
+}
+
+/// Destroy the transient display-info windows and their main-window timer.
+fn close_info_windows(owner: HWND) {
+    INFO_DEADLINE.with(|d| d.set(None));
+    // SAFETY: the timer belongs to this GUI thread and is identified by a private ID.
+    unsafe {
+        let _ = KillTimer(owner, TIMER_OVERLAY);
+    }
+    INFO_WINDOWS.with(|windows| {
+        for hwnd in windows.borrow_mut().drain(..) {
+            // SAFETY: these windows were created on this thread and have not been destroyed elsewhere.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    });
+}
+fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Result<()> {
+    if !(1..=20).contains(&seconds) {
+        return Err(io::Error::other("Недопустимое время оверлея"));
+    }
+    let displays = active_displays()?;
+    if displays.is_empty() {
+        return Err(io::Error::other("Нет активных дисплеев"));
+    }
+    close_info_windows(owner);
+    for (index, display) in displays.iter().enumerate() {
+        let mode = &display.current_mode;
+        let caption = wide(&format!(
+            "Дисплей {}: {}\r\n{} × {}  |  {:.2} Гц\r\nПоложение: {}, {}",
+            index + 1,
+            display.friendly_name,
+            mode.width,
+            mode.height,
+            f64::from(mode.refresh_num) / f64::from(mode.refresh_den),
+            display.desktop_x,
+            display.desktop_y
+        ));
+        // SAFETY: the static class and UTF-16 caption are valid; this unowned popup remains on this thread.
+        let created = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                PCWSTR(caption.as_ptr()),
+                WS_POPUP | WS_BORDER,
+                display.desktop_x.saturating_add(30),
+                display.desktop_y.saturating_add(30),
+                400,
+                95,
+                None,
+                None,
+                instance,
+                None,
+            )
+        };
+        let window = match created {
+            Ok(window) => window,
+            Err(error) => {
+                close_info_windows(owner);
+                return Err(io::Error::other(error));
+            }
+        };
+        INFO_WINDOWS.with(|windows| windows.borrow_mut().push(window));
+        // SAFETY: shared stock font is not owned by the popup; ShowWindow does not activate it.
+        unsafe {
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            send(window, WM_SETFONT, font.0 as usize, 1);
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+    INFO_DEADLINE.with(|d| {
+        d.set(Some(
+            Instant::now() + Duration::from_secs(u64::from(seconds)),
+        ))
+    });
+    // SAFETY: owner is a live window on this thread and timer ID 2 is private to overlays.
+    if unsafe { SetTimer(owner, TIMER_OVERLAY, u32::from(seconds) * 1000, None) } == 0 {
+        let error = io::Error::last_os_error();
+        close_info_windows(owner);
+        return Err(error);
+    }
+    Ok(())
+}
+struct InfoHotkey {
+    hwnd: HWND,
+    active: bool,
+}
+impl InfoHotkey {
+    fn new(hwnd: HWND) -> Self {
+        // SAFETY: ID is unique and the window belongs to this thread.
+        let active = unsafe {
+            RegisterHotKey(
+                hwnd,
+                HOTKEY_INFO,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(b'I'),
+            )
+        }
+        .is_ok();
+        Self { hwnd, active }
+    }
+    fn remove(&mut self) {
+        if self.active {
+            // SAFETY: this ID was registered for this window by this GUI thread.
+            let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_INFO) };
+            self.active = false;
+        }
+    }
+}
+impl Drop for InfoHotkey {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+struct Hotkeys {
+    hwnd: HWND,
+    active: [Option<u8>; SLOT_COUNT],
+}
+impl Hotkeys {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            active: [None; SLOT_COUNT],
+        }
+    }
+    fn sync(
+        &mut self,
+        slots: &[Option<ManualSlot>; SLOT_COUNT],
+        hotkeys: &[u8; SLOT_COUNT],
+    ) -> Vec<usize> {
+        let mut failed = Vec::new();
+        // Release obsolete registrations first so moving a shortcut between slots works.
+        for i in 0..SLOT_COUNT {
+            let wanted = if slots[i].is_some() && hotkeys[i] != 0 {
+                Some(hotkeys[i])
+            } else {
+                None
+            };
+            if self.active[i].is_some() && self.active[i] != wanted {
+                // SAFETY: the ID was registered by this GUI thread for this window.
+                let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_BASE + i as i32) };
+                self.active[i] = None;
+            }
+        }
+        for i in 0..SLOT_COUNT {
+            if slots[i].is_none() || hotkeys[i] == 0 || self.active[i] == Some(hotkeys[i]) {
+                continue;
+            }
+            let Some((pair, digit)) = config::hotkey_parts(hotkeys[i]) else {
+                failed.push(i + 1);
+                continue;
+            };
+            let modifiers = match pair {
+                0 => MOD_CONTROL | MOD_ALT,
+                1 => MOD_CONTROL | MOD_SHIFT,
+                _ => MOD_ALT | MOD_SHIFT,
+            };
+            // SAFETY: hwnd and the IDs are owned by this GUI thread, and VK_0..VK_9 are valid.
+            match unsafe {
+                RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_BASE + i as i32,
+                    modifiers | MOD_NOREPEAT,
+                    u32::from(b'0' + digit),
+                )
+            } {
+                Ok(()) => self.active[i] = Some(hotkeys[i]),
+                Err(_) => failed.push(i + 1),
+            }
+        }
+        failed
+    }
+}
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        for (i, active) in self.active.iter().enumerate() {
+            if active.is_some() {
+                // SAFETY: unregister the IDs registered by this GUI thread.
+                let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_BASE + i as i32) };
+            }
+        }
+    }
+}
+
+struct Ui {
+    hwnd: HWND,
+    global: HWND,
+    close_tray: HWND,
+    minimize_tray: HWND,
+    overlay_seconds: HWND,
+    displays: HWND,
+    modes: HWND,
+    list: HWND,
+    slot_buttons: [HWND; PAGE_SIZE],
+    key_choices: [HWND; PAGE_SIZE],
+    slot_page: usize,
+    slot_page_control: HWND,
+    hotkeys: Hotkeys,
+    info_hotkey: InfoHotkey,
+    instance: HINSTANCE,
+    tray: Option<Tray>,
+    config: Config,
+    path: PathBuf,
+    service: Service,
+    available_displays: Vec<ActiveDisplay>,
+    available_modes: Vec<Mode>,
+    pending: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
+}
+impl Ui {
+    fn error(&self, e: impl std::fmt::Display) {
+        let _ = message(self.hwnd, &e.to_string(), MB_OK | MB_ICONERROR);
+    }
+    fn persist(&mut self) -> io::Result<()> {
+        // Persist before dispatch: a failed write leaves the running service and file unchanged.
+        config::save(&self.path, &self.config)?;
+        let reply = self
+            .service
+            .update(self.config.enabled, self.config.rules.clone())
+            .map_err(io::Error::other)?;
+        self.pending.push(reply);
+        Ok(())
+    }
+    fn update_displays(&mut self) -> io::Result<()> {
+        let displays = active_displays()?;
+        send(self.displays, CB_RESETCONTENT, 0, 0);
+        for display in &displays {
+            add_text(
+                self.displays,
+                CB_ADDSTRING,
+                &format!("{}  [{}]", display.friendly_name, display.id),
+            )?;
+        }
+        self.available_displays = displays;
+        if !self.available_displays.is_empty() {
+            send(self.displays, CB_SETCURSEL, 0, 0);
+        }
+        self.update_modes()
+    }
+    fn update_modes(&mut self) -> io::Result<()> {
+        send(self.modes, CB_RESETCONTENT, 0, 0);
+        self.available_modes.clear();
+        let index = send(self.displays, CB_GETCURSEL, 0, 0);
+        if index < 0 {
+            return Ok(());
+        }
+        let Some(display) = self.available_displays.get(index as usize) else {
+            return Ok(());
+        };
+        let modes = supported_modes(&display.id)?;
+        for mode in &modes {
+            add_text(
+                self.modes,
+                CB_ADDSTRING,
+                &format!(
+                    "{} × {}  |  {:.2} Hz",
+                    mode.width,
+                    mode.height,
+                    f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
+                ),
+            )?;
+        }
+        self.available_modes = modes;
+        if !self.available_modes.is_empty() {
+            send(self.modes, CB_SETCURSEL, 0, 0);
+        }
+        Ok(())
+    }
+    fn selected_target(&self) -> io::Result<(String, Mode)> {
+        let display = send(self.displays, CB_GETCURSEL, 0, 0);
+        let mode = send(self.modes, CB_GETCURSEL, 0, 0);
+        if display < 0 || mode < 0 {
+            return Err(io::Error::other("Выберите дисплей и поддерживаемый режим"));
+        }
+        let display = self
+            .available_displays
+            .get(display as usize)
+            .ok_or_else(|| io::Error::other("Дисплей недоступен"))?;
+        let mode = self
+            .available_modes
+            .get(mode as usize)
+            .ok_or_else(|| io::Error::other("Режим недоступен"))?;
+        Ok((display.id.clone(), mode.clone()))
+    }
+    fn refresh_list(&self) -> io::Result<()> {
+        send(self.list, LB_RESETCONTENT, 0, 0);
+        for r in &self.config.rules {
+            add_text(
+                self.list,
+                LB_ADDSTRING,
+                &format!(
+                    "{}  {}  —  {}×{}  {:.2} Hz  [{}]",
+                    if r.enabled { "[✓]" } else { "[ ]" },
+                    r.executable,
+                    r.mode.width,
+                    r.mode.height,
+                    f64::from(r.mode.refresh_num) / f64::from(r.mode.refresh_den),
+                    r.display_id
+                ),
+            )?;
+        }
+        Ok(())
+    }
+    fn selected_indices(&self) -> io::Result<Vec<usize>> {
+        let count = send(self.list, LB_GETSELCOUNT, 0, 0);
+        if count < 0 {
+            return Err(io::Error::other("Не удалось получить выделение"));
+        }
+        let mut items = vec![0i32; count as usize];
+        if count > 0 {
+            let read = send(
+                self.list,
+                LB_GETSELITEMS,
+                count as usize,
+                items.as_mut_ptr() as isize,
+            );
+            if read < 0 {
+                return Err(io::Error::other("Не удалось получить выделение"));
+            }
+            items.truncate(read as usize);
+        }
+        Ok(items
+            .into_iter()
+            .filter_map(|i| usize::try_from(i).ok())
+            .collect())
+    }
+    fn commit(&mut self, previous: Config) {
+        if let Err(error) = self.persist() {
+            self.config = previous;
+            self.error(error);
+        }
+        self.refresh_slots();
+        if let Err(error) = self.refresh_list() {
+            self.error(error);
+        }
+        self.refresh_checkboxes();
+    }
+    fn refresh_checkboxes(&self) {
+        for (control, checked) in [
+            (self.global, self.config.enabled),
+            (self.close_tray, self.config.close_to_tray),
+            (self.minimize_tray, self.config.minimize_to_tray),
+        ] {
+            send(control, BM_SETCHECK, usize::from(checked), 0);
+        }
+        send(
+            self.overlay_seconds,
+            CB_SETCURSEL,
+            usize::from(self.config.overlay_seconds - 1),
+            0,
+        );
+    }
+    fn refresh_slots(&mut self) {
+        for (visible, button) in self.slot_buttons.iter().enumerate() {
+            let index = self.slot_page * PAGE_SIZE + visible;
+            let label = match &self.config.slots[index] {
+                Some(slot) => format!(
+                    "{}: {}×{} {:.2} Hz",
+                    index + 1,
+                    slot.mode.width,
+                    slot.mode.height,
+                    f64::from(slot.mode.refresh_num) / f64::from(slot.mode.refresh_den)
+                ),
+                None => format!("{}: пусто", index + 1),
+            };
+            let text = wide(&label);
+            // SAFETY: the live button consumes the NUL-terminated text synchronously.
+            unsafe {
+                let _ = SetWindowTextW(*button, PCWSTR(text.as_ptr()));
+            }
+            send(
+                self.key_choices[visible],
+                CB_SETCURSEL,
+                self.config.hotkeys[index] as usize,
+                0,
+            );
+        }
+        let failed = self.hotkeys.sync(&self.config.slots, &self.config.hotkeys);
+        if !failed.is_empty() {
+            self.error(format!("Не удалось зарегистрировать сочетания для слотов {failed:?}: они могут быть заняты другой программой."));
+        }
+    }
+    fn preview_target(&mut self, display: String, mode: Mode) -> io::Result<()> {
+        if self.config.enabled {
+            return Err(io::Error::other(
+                "Сначала отключите автопереключение и дождитесь восстановления режима.",
+            ));
+        }
+        HOTKEYS_BLOCKED.with(|b| b.set(true));
+        let result = self.preview_target_inner(display, mode);
+        HOTKEYS_BLOCKED.with(|b| b.set(false));
+        result
+    }
+    fn preview_target_inner(&mut self, display: String, mode: Mode) -> io::Result<()> {
+        if message(self.hwnd, "Будет применён выбранный режим. Подтвердите его в течение 15 секунд, иначе программа попытается восстановить прежний. При ошибке может потребоваться ручное восстановление средствами Windows.", MB_YESNO | MB_ICONWARNING) != IDYES { return Ok(()); }
+        let reply = self
+            .service
+            .apply_manual(display, mode)
+            .map_err(io::Error::other)?;
+        reply
+            .recv()
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        let keep = message(self.hwnd, "Сохранить новый режим? Если не ответить в течение 15 секунд, программа попытается восстановить прежний.", MB_YESNO | MB_ICONQUESTION) == IDYES;
+        let reply = self
+            .service
+            .confirm_manual(keep)
+            .map_err(io::Error::other)?;
+        reply
+            .recv()
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+    fn use_slot(&mut self, index: usize) -> io::Result<()> {
+        let slot = self
+            .config
+            .slots
+            .get(index)
+            .and_then(Clone::clone)
+            .ok_or_else(|| io::Error::other("Слот пуст"))?;
+        self.preview_target(slot.display_id, slot.mode)
+    }
+    fn command(&mut self, id: u16, event: u16) -> io::Result<()> {
+        if id == ID_DISPLAYS && event as u32 == CBN_SELCHANGE {
+            return self.update_modes();
+        }
+        if id == ID_OVERLAY_SECONDS && event as u32 == CBN_SELCHANGE {
+            let selected = send(self.overlay_seconds, CB_GETCURSEL, 0, 0);
+            if !(0..20).contains(&selected) {
+                return Err(io::Error::other("Недопустимое время оверлея"));
+            }
+            let previous = self.config.clone();
+            self.config.overlay_seconds = selected as u8 + 1;
+            self.commit(previous);
+            return Ok(());
+        }
+        if id == ID_SLOT_PAGE && event as u32 == CBN_SELCHANGE {
+            let page = send(self.slot_page_control, CB_GETCURSEL, 0, 0);
+            if !(0..3).contains(&page) {
+                return Err(io::Error::other("Недопустимая страница слотов"));
+            }
+            self.slot_page = page as usize;
+            self.refresh_slots();
+            return Ok(());
+        }
+        if (ID_KEY_BASE..ID_KEY_BASE + PAGE_SIZE as u16).contains(&id)
+            && event as u32 == CBN_SELCHANGE
+        {
+            let visible = usize::from(id - ID_KEY_BASE);
+            let index = self.slot_page * PAGE_SIZE + visible;
+            let value = send(self.key_choices[visible], CB_GETCURSEL, 0, 0);
+            if !(0..=30).contains(&value) {
+                return Err(io::Error::other("Недопустимое сочетание"));
+            }
+            let previous = self.config.clone();
+            self.config.hotkeys[index] = value as u8;
+            self.commit(previous);
+            return Ok(());
+        }
+        if event != 0 {
+            return Ok(());
+        }
+        let previous = self.config.clone();
+        match id {
+            ID_ENABLE => self.config.enabled = send(self.global, BM_GETCHECK, 0, 0) == 1,
+            ID_CLOSE_TRAY => {
+                self.config.close_to_tray = send(self.close_tray, BM_GETCHECK, 0, 0) == 1
+            }
+            ID_MINIMIZE_TRAY => {
+                self.config.minimize_to_tray = send(self.minimize_tray, BM_GETCHECK, 0, 0) == 1
+            }
+            ID_ADD => {
+                let target = self.selected_target()?;
+                let files = choose_files(self.hwnd)?;
+                let mut skipped = 0;
+                for file in files {
+                    let path = file.to_string_lossy().into_owned();
+                    if self
+                        .config
+                        .rules
+                        .iter()
+                        .any(|r| normalized_path(&r.executable) == normalized_path(&path))
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    self.config.rules.push(Rule {
+                        executable: path,
+                        display_id: target.0.clone(),
+                        mode: target.1.clone(),
+                        enabled: true,
+                    });
+                }
+                if skipped > 0 {
+                    let _ = message(
+                        self.hwnd,
+                        &format!("Пропущено дубликатов: {skipped}"),
+                        MB_OK,
+                    );
+                }
+            }
+            ID_EDIT => {
+                let indices = self.selected_indices()?;
+                if indices.len() != 1 {
+                    return Err(io::Error::other("Выберите одну запись"));
+                }
+                let target = self.selected_target()?;
+                if let Some(rule) = self.config.rules.get_mut(indices[0]) {
+                    rule.display_id = target.0;
+                    rule.mode = target.1;
+                }
+            }
+            ID_TOGGLE => {
+                let indices = self.selected_indices()?;
+                for i in indices {
+                    if let Some(rule) = self.config.rules.get_mut(i) {
+                        rule.enabled = !rule.enabled;
+                    }
+                }
+            }
+            ID_DELETE => {
+                let mut indices = self.selected_indices()?;
+                if indices.is_empty() {
+                    return Ok(());
+                }
+                if message(
+                    self.hwnd,
+                    "Удалить выбранные правила?",
+                    MB_YESNO | MB_ICONQUESTION,
+                ) != IDYES
+                {
+                    return Ok(());
+                }
+                indices.sort_unstable();
+                indices.dedup();
+                for i in indices.into_iter().rev() {
+                    if i < self.config.rules.len() {
+                        self.config.rules.remove(i);
+                    }
+                }
+            }
+            ID_STARTUP_ADD => {
+                if message(self.hwnd, "Создать задание автозапуска при входе текущего пользователя с максимальными доступными правами? Для настройки может потребоваться запуск от имени администратора. Задание не обновляется автоматически при перемещении EXE.", MB_YESNO | MB_ICONQUESTION) != IDYES { return Ok(()); }
+                windows_autostart::enable()?;
+                let _ = message(
+                    self.hwnd,
+                    "Задание создано. Проверьте автозапуск при следующем входе в Windows.",
+                    MB_OK,
+                );
+                return Ok(());
+            }
+            ID_STARTUP_REMOVE => {
+                if message(
+                    self.hwnd,
+                    "Удалить задание автозапуска AutoDisplayChanger для текущего пользователя?",
+                    MB_YESNO | MB_ICONQUESTION,
+                ) != IDYES
+                {
+                    return Ok(());
+                }
+                windows_autostart::disable()?;
+                let _ = message(self.hwnd, "Задание автозапуска удалено.", MB_OK);
+                return Ok(());
+            }
+            ID_INFO => {
+                return show_info_windows(self.hwnd, self.instance, self.config.overlay_seconds)
+            }
+            ID_APPLY => {
+                let (display, mode) = self.selected_target()?;
+                return self.preview_target(display, mode);
+            }
+            id if (ID_SLOT_BASE..ID_SLOT_BASE + PAGE_SIZE as u16).contains(&id) => {
+                let index = self.slot_page * PAGE_SIZE + usize::from(id - ID_SLOT_BASE);
+                if self.config.slots[index].is_some() {
+                    let choice = message(self.hwnd, "Да — заменить слот выбранным дисплеем и режимом. Нет — очистить слот. Отмена — ничего не менять.", MB_YESNOCANCEL | MB_ICONQUESTION);
+                    if choice == IDCANCEL {
+                        return Ok(());
+                    }
+                    if choice == IDNO {
+                        self.config.slots[index] = None;
+                    } else {
+                        let (display_id, mode) = self.selected_target()?;
+                        self.config.slots[index] = Some(ManualSlot { display_id, mode });
+                    }
+                } else {
+                    let (display_id, mode) = self.selected_target()?;
+                    self.config.slots[index] = Some(ManualSlot { display_id, mode });
+                }
+            }
+            ID_ABOUT => {
+                let _ = message(self.hwnd, "AutoDisplayChanger — экспериментальный незавершённый Rust-порт. Код создан с использованием LLM.\n\nМодифицированная версия, не оригинальная программа Display Hot Keys; авторы изменений не являются оригинальными разработчиками. Оригинальный разработчик: Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL-3.0-only и дополнительные условия; см. LICENSE.txt и ADDITIONAL_TERMS.txt.", MB_OK);
+                return Ok(());
+            }
+            ID_REFRESH => return self.update_displays(),
+            _ => return Ok(()),
+        }
+        if self.config != previous {
+            self.commit(previous);
+        }
+        Ok(())
+    }
+    fn timer(&mut self) {
+        let mut replies = std::mem::take(&mut self.pending);
+        for reply in replies.drain(..) {
+            match reply.try_recv() {
+                Ok(Err(error)) => self.error(error),
+                Ok(Ok(())) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.pending.push(reply),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.error("Сервис остановился")
+                }
+            }
+        }
+        while let Some(event) = self.service.try_event() {
+            if let Event::Error(error) = event {
+                eprintln!("AutoDisplayChanger: {error}");
+                self.error(error);
+            }
+        }
+    }
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let path = config::default_path()?;
+    // Never replace a corrupt settings file with defaults.
+    let saved = config::load(&path)?;
+    // SAFETY: None retrieves this process's module handle; it remains valid for the process lifetime.
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    // SAFETY: IDC_ARROW refers to a shared system cursor, with no ownership transferred.
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+    // SAFETY: resource ID 1 was embedded by build.rs into this executable.
+    let icon = unsafe { LoadIconW(instance, PCWSTR(1usize as *const u16))? };
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hIcon: icon,
+        hInstance: instance,
+        hCursor: cursor,
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut c_void),
+        lpszClassName: w!("AutoDisplayChangerMain"),
+        ..Default::default()
+    };
+    // SAFETY: class fields and callback are valid for process lifetime; class name is static.
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: static class/title are NUL-terminated and the registered class remains valid.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("AutoDisplayChangerMain"),
+            w!("AutoDisplayChanger — экспериментальная версия"),
+            WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            900,
+            650,
+            None,
+            None,
+            instance,
+            None,
+        )?
+    };
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Автоматические профили приложений",
+        0,
+        WINDOW_STYLE(0),
+        (20, 12, 700, 22),
+    )?;
+    let global = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Включить автопереключение",
+        ID_ENABLE,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (20, 38, 310, 25),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Сведения о дисплеях",
+        ID_INFO,
+        WS_TABSTOP,
+        (600, 36, 150, 27),
+    )?;
+    let overlay_seconds = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_OVERLAY_SECONDS,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (755, 36, 95, 250),
+    )?;
+    for seconds in 1..=20 {
+        add_text(overlay_seconds, CB_ADDSTRING, &format!("{seconds} сек."))?;
+    }
+    let _ = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Автозапуск +",
+        ID_STARTUP_ADD,
+        WS_TABSTOP,
+        (340, 36, 125, 27),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Автозапуск −",
+        ID_STARTUP_REMOVE,
+        WS_TABSTOP,
+        (470, 36, 125, 27),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Дисплей",
+        0,
+        WINDOW_STYLE(0),
+        (20, 75, 80, 20),
+    )?;
+    let displays = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_DISPLAYS,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (105, 72, 600, 200),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Обновить",
+        ID_REFRESH,
+        WS_TABSTOP,
+        (715, 71, 135, 27),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Режим",
+        0,
+        WINDOW_STYLE(0),
+        (20, 113, 80, 20),
+    )?;
+    let modes = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_MODES,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (105, 110, 450, 300),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Применить вручную",
+        ID_APPLY,
+        WS_TABSTOP,
+        (575, 108, 200, 27),
+    )?;
+    let list = control(
+        hwnd,
+        instance,
+        w!("LISTBOX"),
+        "",
+        ID_LIST,
+        WINDOW_STYLE((LBS_EXTENDEDSEL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32)
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_HSCROLL
+            | WS_TABSTOP,
+        (20, 150, 830, 230),
+    )?;
+    let buttons = [
+        ("Добавить EXE…", ID_ADD),
+        ("Изменить режим", ID_EDIT),
+        ("Вкл./выкл.", ID_TOGGLE),
+        ("Удалить", ID_DELETE),
+        ("О программе", ID_ABOUT),
+    ];
+    for (i, (text, id)) in buttons.iter().enumerate() {
+        let _ = control(
+            hwnd,
+            instance,
+            w!("BUTTON"),
+            text,
+            *id,
+            WS_TABSTOP,
+            (20 + 168 * i as i32, 395, 158, 32),
+        )?;
+    }
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Слоты: выберите дисплей и режим и нажмите слот. Ниже — глобальные горячие клавиши.",
+        0,
+        WINDOW_STYLE(0),
+        (20, 438, 830, 25),
+    )?;
+    let mut slot_buttons = [HWND::default(); PAGE_SIZE];
+    for (i, button) in slot_buttons.iter_mut().enumerate() {
+        *button = control(
+            hwnd,
+            instance,
+            w!("BUTTON"),
+            "",
+            ID_SLOT_BASE + i as u16,
+            WS_TABSTOP,
+            (20 + 208 * i as i32, 470, 198, 32),
+        )?;
+    }
+    let mut key_choices = [HWND::default(); PAGE_SIZE];
+    for (i, choice) in key_choices.iter_mut().enumerate() {
+        *choice = control(
+            hwnd,
+            instance,
+            w!("COMBOBOX"),
+            "",
+            ID_KEY_BASE + i as u16,
+            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+            (20 + 208 * i as i32, 510, 198, 260),
+        )?;
+        add_text(*choice, CB_ADDSTRING, "Без горячей клавиши")?;
+        for prefix in ["Ctrl+Alt", "Ctrl+Shift", "Alt+Shift"] {
+            for digit in 0..10 {
+                add_text(*choice, CB_ADDSTRING, &format!("{prefix}+{digit}"))?;
+            }
+        }
+    }
+    let slot_page_control = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_SLOT_PAGE,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (20, 550, 200, 140),
+    )?;
+    for label in ["Слоты 1–4", "Слоты 5–8", "Слоты 9–12"] {
+        add_text(slot_page_control, CB_ADDSTRING, label)?;
+    }
+    send(slot_page_control, CB_SETCURSEL, 0, 0);
+    let close_tray = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Закрывать в трей",
+        ID_CLOSE_TRAY,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (250, 550, 210, 25),
+    )?;
+    let minimize_tray = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Сворачивать в трей",
+        ID_MINIMIZE_TRAY,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (490, 550, 240, 25),
+    )?;
+    let service = Service::start_windows(Duration::from_millis(350), Duration::from_millis(250))?;
+    let mut ui = Ui {
+        hwnd,
+        global,
+        close_tray,
+        minimize_tray,
+        overlay_seconds,
+        displays,
+        modes,
+        list,
+        slot_buttons,
+        key_choices,
+        slot_page: 0,
+        slot_page_control,
+        hotkeys: Hotkeys::new(hwnd),
+        info_hotkey: InfoHotkey::new(hwnd),
+        instance,
+        tray: None,
+        config: saved,
+        path,
+        service,
+        available_displays: Vec::new(),
+        available_modes: Vec::new(),
+        pending: Vec::new(),
+    };
+    ui.refresh_checkboxes();
+    // SAFETY: the registered system message name is a NUL-terminated static string.
+    TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        Ordering::Relaxed,
+    );
+    match Tray::new(hwnd, icon) {
+        Ok(tray) => ui.tray = Some(tray),
+        Err(error) => ui.error(format!("{error}. Закрытие окна завершит программу.")),
+    }
+    if !ui.info_hotkey.active {
+        ui.error(
+            "Не удалось зарегистрировать Ctrl+Alt+I. Оверлей можно открыть кнопкой или через трей.",
+        );
+    }
+    ui.refresh_list()?;
+    ui.refresh_slots();
+    if let Err(error) = ui.update_displays() {
+        ui.error(error);
+    }
+    ui.pending.push(
+        ui.service
+            .update(ui.config.enabled, ui.config.rules.clone())
+            .map_err(io::Error::other)?,
+    );
+    // SAFETY: hwnd is a live top-level window; timer ID is private to that window, callback None uses WM_TIMER.
+    if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: hwnd is valid; the window is shown only after all child controls were constructed.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: msg is writable, and a null window retrieves the calling thread's messages.
+        let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if status == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if status == 0 {
+            break;
+        }
+        // SAFETY: msg was populated by GetMessageW and remains valid during dispatch.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        loop {
+            let action = ACTIONS.with(|queue| queue.borrow_mut().pop_front());
+            match action {
+                Some(Action::Command(id, event)) => {
+                    if let Err(error) = ui.command(id, event) {
+                        ui.error(error);
+                    }
+                }
+                Some(Action::Timer) => ui.timer(),
+                Some(Action::Hotkey(index)) => {
+                    if let Err(error) = ui.use_slot(index) {
+                        ui.error(error);
+                    }
+                }
+                Some(Action::ShowInfo) => {
+                    if let Err(error) =
+                        show_info_windows(hwnd, ui.instance, ui.config.overlay_seconds)
+                    {
+                        ui.error(error);
+                    }
+                }
+                Some(Action::Open) => {
+                    // SAFETY: hwnd is the live GUI window owned by this thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                Some(Action::TrayMenu) => match tray_menu(hwnd, ui.config.enabled) {
+                    Ok(Some(action)) => ACTIONS.with(|q| q.borrow_mut().push_front(action)),
+                    Ok(None) => {}
+                    Err(error) => ui.error(error),
+                },
+                Some(Action::ToggleProfiles) => {
+                    let previous = ui.config.clone();
+                    ui.config.enabled = !ui.config.enabled;
+                    ui.commit(previous);
+                }
+                Some(Action::TaskbarCreated) => {
+                    if let Some(tray) = ui.tray.as_mut() {
+                        if let Err(error) = tray.add() {
+                            // SAFETY: keep our live window reachable if Explorer cannot restore the icon.
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            }
+                            ui.error(error);
+                        }
+                    }
+                }
+                Some(Action::Minimize) => {
+                    let tray_active = ui.tray.as_ref().is_some_and(|tray| tray.active);
+                    // SAFETY: the window belongs to this thread; ignore stale minimize notifications.
+                    if tray_behavior::on_minimize(ui.config.minimize_to_tray, tray_active)
+                        == MinimizeAction::Hide
+                        && unsafe { IsIconic(hwnd).as_bool() }
+                    {
+                        // SAFETY: tray is available and hwnd remains owned by this thread.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                }
+                Some(Action::Close)
+                    if tray_behavior::on_close(
+                        ui.config.close_to_tray,
+                        ui.tray.as_ref().is_some_and(|tray| tray.active),
+                    ) == CloseAction::Hide =>
+                {
+                    // SAFETY: hide the live GUI window while the tray icon remains available.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                Some(Action::Close | Action::Exit) => {
+                    if let Err(error) = ui.service.shutdown() {
+                        let text = format!("Не удалось восстановить исходный режим: {error}\nВыйти всё равно? Повторите попытку, выбрав Нет.");
+                        if message(hwnd, &text, MB_YESNO | MB_ICONERROR) != IDYES {
+                            continue;
+                        }
+                    }
+                    ui.hotkeys
+                        .sync(&std::array::from_fn(|_| None), &[0; SLOT_COUNT]);
+                    ui.info_hotkey.remove();
+                    close_info_windows(hwnd);
+                    if let Some(tray) = ui.tray.as_mut() {
+                        tray.remove();
+                    }
+                    // SAFETY: the timer and window belong to this GUI thread and are still live.
+                    unsafe {
+                        let _ = KillTimer(hwnd, 1);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    Ok(())
+}
