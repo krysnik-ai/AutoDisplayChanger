@@ -1468,8 +1468,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     }
-                    ui.hotkeys
-                        .sync(&std::array::from_fn(|_| None), &[0; SLOT_COUNT]);
+                    ui.hotkeys.clear();
                     ui.info_hotkey.remove();
                     close_info_windows(hwnd);
                     if let Some(tray) = ui.tray.as_mut() {
