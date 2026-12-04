@@ -16,9 +16,40 @@ fn default_close_to_tray() -> bool {
     true
 }
 
-/// 0 disables a shortcut; 1..=30 select one of three modifier pairs and digits 0..9.
-pub fn default_hotkeys() -> [u8; SLOT_COUNT] {
-    [2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+/// Windows RegisterHotKey modifier bits (Alt=1, Ctrl=2, Shift=4, Win=8).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub key: u32,
+}
+impl Hotkey {
+    pub fn valid(self) -> bool {
+        self.modifiers > 0
+            && self.modifiers <= 15
+            && (1..=254).contains(&self.key)
+            && !matches!(self.key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5 | 0x7b)
+            && !(self.modifiers == 3 && self.key == u32::from(b'I'))
+    }
+}
+fn legacy_hotkey(value: u8) -> Option<Hotkey> {
+    if !(1..=30).contains(&value) {
+        return None;
+    }
+    let pair = (value - 1) / 10;
+    let digit = (value - 1) % 10;
+    Some(Hotkey {
+        modifiers: [3, 6, 5][usize::from(pair)],
+        key: u32::from(b'0' + digit),
+    })
+}
+pub fn default_hotkeys() -> [Option<Hotkey>; SLOT_COUNT] {
+    std::array::from_fn(|i| {
+        if i < 4 {
+            legacy_hotkey(i as u8 + 2)
+        } else {
+            None
+        }
+    })
 }
 fn empty_slots() -> [Option<ManualSlot>; SLOT_COUNT] {
     std::array::from_fn(|_| None)
@@ -38,23 +69,34 @@ fn deserialize_slots<'de, D: Deserializer<'de>>(
     }
     Ok(output)
 }
-fn deserialize_hotkeys<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; SLOT_COUNT], D::Error> {
-    let values = Vec::<u8>::deserialize(d)?;
+fn deserialize_hotkeys<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<[Option<Hotkey>; SLOT_COUNT], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(u8),
+        Current(Hotkey),
+        Disabled(()),
+    }
+    let values = Vec::<Entry>::deserialize(d)?;
     if values.len() != 4 && values.len() != SLOT_COUNT {
         return Err(serde::de::Error::custom(
             "expected four legacy shortcuts or twelve shortcuts",
         ));
     }
-    let mut output = [0; SLOT_COUNT];
+    let mut output = [None; SLOT_COUNT];
     for (target, value) in output.iter_mut().zip(values) {
-        *target = value;
+        *target = match value {
+            Entry::Legacy(0) | Entry::Disabled(()) => None,
+            Entry::Legacy(n) => Some(
+                legacy_hotkey(n)
+                    .ok_or_else(|| serde::de::Error::custom("invalid legacy shortcut"))?,
+            ),
+            Entry::Current(key) => Some(key),
+        };
     }
     Ok(output)
-}
-pub fn hotkey_parts(value: u8) -> Option<(u8, u8)> {
-    (1..=30)
-        .contains(&value)
-        .then(|| ((value - 1) / 10, (value - 1) % 10))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -77,7 +119,7 @@ pub struct Config {
     #[serde(default = "empty_slots", deserialize_with = "deserialize_slots")]
     pub slots: [Option<ManualSlot>; SLOT_COUNT],
     #[serde(default = "default_hotkeys", deserialize_with = "deserialize_hotkeys")]
-    pub hotkeys: [u8; SLOT_COUNT],
+    pub hotkeys: [Option<Hotkey>; SLOT_COUNT],
 }
 impl Default for Config {
     fn default() -> Self {
@@ -108,8 +150,8 @@ impl Config {
             ));
         }
         let mut used = std::collections::HashSet::new();
-        for key in self.hotkeys {
-            if key != 0 && (hotkey_parts(key).is_none() || !used.insert(key)) {
+        for key in self.hotkeys.into_iter().flatten() {
+            if !key.valid() || !used.insert(key) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid or duplicate hotkey",
@@ -205,20 +247,30 @@ mod tests {
     }
     #[test]
     fn validates_hotkeys_and_preserves_old_config() -> Result<(), Box<dyn std::error::Error>> {
-        let mut config: Config =
-            serde_json::from_str(r#"{"schema_version":1,"enabled":false,"rules":[]}"#)?;
+        let mut config: Config = serde_json::from_str(
+            r#"{"schema_version":1,"enabled":false,"rules":[],"hotkeys":[2,3,4,5]}"#,
+        )?;
         assert_eq!(config.hotkeys, default_hotkeys());
-        assert_eq!(hotkey_parts(2), Some((0, 1)));
-        assert_eq!(hotkey_parts(30), Some((2, 9)));
-        assert_eq!(hotkey_parts(31), None);
-        config.hotkeys = [0, 0, 12, 30, 0, 0, 0, 0, 0, 0, 0, 0];
+        config.hotkeys[5] = Some(Hotkey {
+            modifiers: 6,
+            key: 0x74,
+        });
         config.validate()?;
-        let serialized = serde_json::to_string(&config)?;
-        assert_eq!(serde_json::from_str::<Config>(&serialized)?, config);
-        config.hotkeys = [2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            serde_json::from_str::<Config>(&serde_json::to_string(&config)?)?,
+            config
+        );
+        config.hotkeys[6] = config.hotkeys[5];
         assert!(config.validate().is_err());
-        config.hotkeys = [31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        config.hotkeys[6] = Some(Hotkey {
+            modifiers: 0,
+            key: 0x41,
+        });
         assert!(config.validate().is_err());
+        assert!(serde_json::from_str::<Config>(
+            r#"{"schema_version":1,"enabled":false,"rules":[],"hotkeys":[31,0,0,0]}"#
+        )
+        .is_err());
         Ok(())
     }
     #[test]
@@ -229,8 +281,8 @@ mod tests {
             config.slots[0].as_ref().map(|s| &s.display_id),
             Some(&"old-monitor".to_owned())
         );
-        assert_eq!(&config.hotkeys[..4], &[2, 3, 4, 5]);
-        assert_eq!(&config.hotkeys[4..], &[0; 8]);
+        assert_eq!(&config.hotkeys[..4], &default_hotkeys()[..4]);
+        assert_eq!(&config.hotkeys[4..], &[None; 8]);
         config.slots[11] = Some(ManualSlot {
             display_id: "monitor".into(),
             mode: Mode {
@@ -240,13 +292,13 @@ mod tests {
                 refresh_den: 1001,
             },
         });
-        config.hotkeys[11] = 30;
+        config.hotkeys[11] = legacy_hotkey(30);
         config.validate()?;
         assert_eq!(
             serde_json::from_str::<Config>(&serde_json::to_string(&config)?)?,
             config
         );
-        config.hotkeys[10] = 30;
+        config.hotkeys[10] = legacy_hotkey(30);
         assert!(config.validate().is_err());
         assert!(serde_json::from_str::<Config>(
             r#"{"schema_version":1,"enabled":false,"rules":[],"slots":[null]}"#

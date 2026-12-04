@@ -1,5 +1,5 @@
 //! Win32 GUI boundary. All calls into Win32 are confined to this module.
-use autodisplaychanger::config::{self, Config, ManualSlot, SLOT_COUNT};
+use autodisplaychanger::config::{self, Config, Hotkey, ManualSlot, SLOT_COUNT};
 use autodisplaychanger::profiles::{normalized_path, Mode, Rule};
 use autodisplaychanger::service::{Event, Service};
 use autodisplaychanger::tray_behavior::{self, CloseAction, MinimizeAction};
@@ -22,7 +22,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -69,9 +70,11 @@ enum Action {
     TaskbarCreated,
     ToggleProfiles,
     ShowInfo,
+    CancelCapture,
 }
 thread_local! {
     static ACTIONS: RefCell<VecDeque<Action>> = const { RefCell::new(VecDeque::new()) };
+    static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static HOTKEYS_BLOCKED: Cell<bool> = const { Cell::new(false) };
     static INFO_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static INFO_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -127,6 +130,15 @@ unsafe extern "system" fn window_proc(
                 });
             }
             LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            CAPTURE_ACTIVE.with(|active| {
+                if active.get() {
+                    ACTIONS.with(|q| q.borrow_mut().push_back(Action::CancelCapture));
+                }
+            });
+            // SAFETY: preserve default focus handling.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER => {
             if wparam.0 == TIMER_OVERLAY {
@@ -475,7 +487,7 @@ impl Drop for InfoHotkey {
 
 struct Hotkeys {
     hwnd: HWND,
-    active: [Option<u8>; SLOT_COUNT],
+    active: [Option<Hotkey>; SLOT_COUNT],
 }
 impl Hotkeys {
     fn new(hwnd: HWND) -> Self {
@@ -484,19 +496,23 @@ impl Hotkeys {
             active: [None; SLOT_COUNT],
         }
     }
+    fn clear(&mut self) {
+        for i in 0..SLOT_COUNT {
+            if self.active[i].take().is_some() {
+                // SAFETY: ID was registered on this GUI thread.
+                let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_BASE + i as i32) };
+            }
+        }
+    }
     fn sync(
         &mut self,
         slots: &[Option<ManualSlot>; SLOT_COUNT],
-        hotkeys: &[u8; SLOT_COUNT],
+        hotkeys: &[Option<Hotkey>; SLOT_COUNT],
     ) -> Vec<usize> {
         let mut failed = Vec::new();
         // Release obsolete registrations first so moving a shortcut between slots works.
         for i in 0..SLOT_COUNT {
-            let wanted = if slots[i].is_some() && hotkeys[i] != 0 {
-                Some(hotkeys[i])
-            } else {
-                None
-            };
+            let wanted = if slots[i].is_some() { hotkeys[i] } else { None };
             if self.active[i].is_some() && self.active[i] != wanted {
                 // SAFETY: the ID was registered by this GUI thread for this window.
                 let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_BASE + i as i32) };
@@ -504,28 +520,22 @@ impl Hotkeys {
             }
         }
         for i in 0..SLOT_COUNT {
-            if slots[i].is_none() || hotkeys[i] == 0 || self.active[i] == Some(hotkeys[i]) {
+            if slots[i].is_none() || hotkeys[i].is_none() || self.active[i] == hotkeys[i] {
                 continue;
             }
-            let Some((pair, digit)) = config::hotkey_parts(hotkeys[i]) else {
-                failed.push(i + 1);
+            let Some(key) = hotkeys[i] else {
                 continue;
             };
-            let modifiers = match pair {
-                0 => MOD_CONTROL | MOD_ALT,
-                1 => MOD_CONTROL | MOD_SHIFT,
-                _ => MOD_ALT | MOD_SHIFT,
-            };
-            // SAFETY: hwnd and the IDs are owned by this GUI thread, and VK_0..VK_9 are valid.
+            // SAFETY: the ID and live window belong to this GUI thread; key was validated.
             match unsafe {
                 RegisterHotKey(
                     self.hwnd,
                     HOTKEY_BASE + i as i32,
-                    modifiers | MOD_NOREPEAT,
-                    u32::from(b'0' + digit),
+                    HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT,
+                    key.key,
                 )
             } {
-                Ok(()) => self.active[i] = Some(hotkeys[i]),
+                Ok(()) => self.active[i] = Some(key),
                 Err(_) => failed.push(i + 1),
             }
         }
@@ -543,6 +553,38 @@ impl Drop for Hotkeys {
     }
 }
 
+fn hotkey_label(key: Option<Hotkey>) -> String {
+    let Some(key) = key else {
+        return "Назначить сочетание".into();
+    };
+    let mut parts = Vec::new();
+    for (flag, label) in [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")] {
+        if key.modifiers & flag != 0 {
+            parts.push(label.to_owned());
+        }
+    }
+    let name = match key.key {
+        0x30..=0x39 | 0x41..=0x5a => char::from_u32(key.key).unwrap_or('?').to_string(),
+        0x70..=0x87 => format!("F{}", key.key - 0x6f),
+        0x20 => "Space".into(),
+        0x0d => "Enter".into(),
+        0x09 => "Tab".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x2d => "Insert".into(),
+        0x2e => "Delete".into(),
+        _ => format!("VK-{:02X}", key.key),
+    };
+    parts.push(name);
+    parts.join("+")
+}
+
 struct Ui {
     hwnd: HWND,
     global: HWND,
@@ -554,6 +596,7 @@ struct Ui {
     list: HWND,
     slot_buttons: [HWND; PAGE_SIZE],
     key_choices: [HWND; PAGE_SIZE],
+    capture: Option<usize>,
     slot_page: usize,
     slot_page_control: HWND,
     hotkeys: Hotkeys,
@@ -728,17 +771,77 @@ impl Ui {
             unsafe {
                 let _ = SetWindowTextW(*button, PCWSTR(text.as_ptr()));
             }
-            send(
-                self.key_choices[visible],
-                CB_SETCURSEL,
-                self.config.hotkeys[index] as usize,
-                0,
-            );
+            let label = if self.capture == Some(index) {
+                "Нажмите клавиши…".to_owned()
+            } else {
+                hotkey_label(self.config.hotkeys[index])
+            };
+            let text = wide(&label);
+            // SAFETY: live button consumes the NUL-terminated text synchronously.
+            unsafe {
+                let _ = SetWindowTextW(self.key_choices[visible], PCWSTR(text.as_ptr()));
+            }
+        }
+        if self.capture.is_some() {
+            return;
         }
         let failed = self.hotkeys.sync(&self.config.slots, &self.config.hotkeys);
         if !failed.is_empty() {
             self.error(format!("Не удалось зарегистрировать сочетания для слотов {failed:?}: они могут быть заняты другой программой."));
         }
+    }
+    fn begin_capture(&mut self, index: usize) {
+        self.hotkeys.clear();
+        self.info_hotkey.remove();
+        self.capture = Some(index);
+        CAPTURE_ACTIVE.with(|active| active.set(true));
+        self.refresh_slots();
+        // SAFETY: hwnd belongs to this thread; focus delivers keystrokes to the message loop.
+        let _ = unsafe { SetFocus(self.hwnd) };
+    }
+    fn finish_capture(&mut self, value: Option<Option<Hotkey>>) {
+        let Some(index) = self.capture.take() else {
+            return;
+        };
+        CAPTURE_ACTIVE.with(|active| active.set(false));
+        self.info_hotkey = InfoHotkey::new(self.hwnd);
+        if !self.info_hotkey.active {
+            self.error("Не удалось восстановить Ctrl+Alt+I для сведений о дисплеях.");
+        }
+        if let Some(key) = value {
+            let previous = self.config.clone();
+            self.config.hotkeys[index] = key;
+            self.commit(previous);
+        } else {
+            self.refresh_slots();
+        }
+    }
+    fn capture_key(&mut self, vk: u32) {
+        // SAFETY: GetKeyState reads the keyboard state of the calling GUI thread.
+        let down = |key| unsafe { GetKeyState(key) < 0 };
+        let modifiers = u32::from(down(0x12))
+            | (u32::from(down(0x11)) << 1)
+            | (u32::from(down(0x10)) << 2)
+            | (u32::from(down(0x5b) || down(0x5c)) << 3);
+        if vk == 0x1b && modifiers == 0 {
+            self.finish_capture(None);
+            return;
+        }
+        if vk == 0x08 && modifiers == 0 {
+            self.finish_capture(Some(None));
+            return;
+        }
+        if matches!(vk, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5) {
+            return;
+        }
+        let key = Hotkey { modifiers, key: vk };
+        if !key.valid() {
+            self.error("Удерживайте Ctrl, Alt, Shift или Win и нажмите клавишу. F12 и Ctrl+Alt+I зарезервированы. Esc — отмена, Backspace — очистка.");
+            // SAFETY: restore keyboard focus after the informational dialog.
+            let _ = unsafe { SetFocus(self.hwnd) };
+            return;
+        }
+        self.finish_capture(Some(Some(key)));
     }
     fn apply_target(&mut self, display: String, mode: Mode) -> io::Result<()> {
         if self.config.enabled {
@@ -787,18 +890,8 @@ impl Ui {
             self.refresh_slots();
             return Ok(());
         }
-        if (ID_KEY_BASE..ID_KEY_BASE + PAGE_SIZE as u16).contains(&id)
-            && event as u32 == CBN_SELCHANGE
-        {
-            let visible = usize::from(id - ID_KEY_BASE);
-            let index = self.slot_page * PAGE_SIZE + visible;
-            let value = send(self.key_choices[visible], CB_GETCURSEL, 0, 0);
-            if !(0..=30).contains(&value) {
-                return Err(io::Error::other("Недопустимое сочетание"));
-            }
-            let previous = self.config.clone();
-            self.config.hotkeys[index] = value as u8;
-            self.commit(previous);
+        if (ID_KEY_BASE..ID_KEY_BASE + PAGE_SIZE as u16).contains(&id) && event == 0 {
+            self.begin_capture(self.slot_page * PAGE_SIZE + usize::from(id - ID_KEY_BASE));
             return Ok(());
         }
         if event != 0 {
@@ -1150,7 +1243,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         hwnd,
         instance,
         w!("STATIC"),
-        "Слоты: выберите дисплей и режим и нажмите слот. Ниже — глобальные горячие клавиши.",
+        "Слоты: нажмите слот для сохранения. Для сочетания нажмите кнопку ниже; Esc — отмена, Backspace — удалить.",
         0,
         WINDOW_STYLE(0),
         (20, 438, 830, 25),
@@ -1172,18 +1265,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         *choice = control(
             hwnd,
             instance,
-            w!("COMBOBOX"),
-            "",
+            w!("BUTTON"),
+            "Назначить сочетание",
             ID_KEY_BASE + i as u16,
-            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-            (20 + 208 * i as i32, 510, 198, 260),
+            WS_TABSTOP,
+            (20 + 208 * i as i32, 510, 198, 30),
         )?;
-        add_text(*choice, CB_ADDSTRING, "Без горячей клавиши")?;
-        for prefix in ["Ctrl+Alt", "Ctrl+Shift", "Alt+Shift"] {
-            for digit in 0..10 {
-                add_text(*choice, CB_ADDSTRING, &format!("{prefix}+{digit}"))?;
-            }
-        }
     }
     let slot_page_control = control(
         hwnd,
@@ -1228,6 +1315,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         list,
         slot_buttons,
         key_choices,
+        capture: None,
         slot_page: 0,
         slot_page_control,
         hotkeys: Hotkeys::new(hwnd),
@@ -1284,6 +1372,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if status == 0 {
             break;
         }
+        // Capture only keyboard messages targeted at this application, not modal dialogs.
+        if ui.capture.is_some()
+            && msg.hwnd == hwnd
+            && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+        {
+            ui.capture_key(msg.wParam.0 as u32);
+            continue;
+        }
         // SAFETY: msg was populated by GetMessageW and remains valid during dispatch.
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -1298,18 +1394,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Some(Action::Timer) => ui.timer(),
-                Some(Action::Hotkey(index)) => {
+                Some(Action::Hotkey(index)) if ui.capture.is_none() => {
                     if let Err(error) = ui.use_slot(index) {
                         ui.error(error);
                     }
                 }
-                Some(Action::ShowInfo) => {
+                Some(Action::CancelCapture) => ui.finish_capture(None),
+                Some(Action::Hotkey(_)) => {}
+                Some(Action::ShowInfo) if ui.capture.is_none() => {
                     if let Err(error) =
                         show_info_windows(hwnd, ui.instance, ui.config.overlay_seconds)
                     {
                         ui.error(error);
                     }
                 }
+                Some(Action::ShowInfo) => {}
                 Some(Action::Open) => {
                     // SAFETY: hwnd is the live GUI window owned by this thread.
                     unsafe {
