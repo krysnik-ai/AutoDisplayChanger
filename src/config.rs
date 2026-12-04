@@ -28,8 +28,13 @@ impl Hotkey {
             && self.modifiers <= 15
             && (1..=254).contains(&self.key)
             && !matches!(self.key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5 | 0x7b)
-            && !(self.modifiers == 3 && self.key == u32::from(b'I'))
     }
+}
+fn default_info_hotkey() -> Option<Hotkey> {
+    Some(Hotkey {
+        modifiers: 3,
+        key: u32::from(b'I'),
+    })
 }
 fn legacy_hotkey(value: u8) -> Option<Hotkey> {
     if !(1..=30).contains(&value) {
@@ -115,6 +120,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     #[serde(default = "default_overlay_seconds")]
     pub overlay_seconds: u8,
+    #[serde(default = "default_info_hotkey")]
+    pub info_hotkey: Option<Hotkey>,
     pub rules: Vec<Rule>,
     #[serde(default = "empty_slots", deserialize_with = "deserialize_slots")]
     pub slots: [Option<ManualSlot>; SLOT_COUNT],
@@ -129,6 +136,7 @@ impl Default for Config {
             close_to_tray: true,
             minimize_to_tray: false,
             overlay_seconds: default_overlay_seconds(),
+            info_hotkey: default_info_hotkey(),
             rules: Vec::new(),
             slots: empty_slots(),
             hotkeys: default_hotkeys(),
@@ -150,6 +158,14 @@ impl Config {
             ));
         }
         let mut used = std::collections::HashSet::new();
+        if let Some(key) = self.info_hotkey {
+            if !key.valid() || !used.insert(key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid display info hotkey",
+                ));
+            }
+        }
         for key in self.hotkeys.into_iter().flatten() {
             if !key.valid() || !used.insert(key) {
                 return Err(io::Error::new(
@@ -307,6 +323,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn info_hotkey_defaults_can_be_changed_and_conflicts_are_rejected(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut config: Config =
+            serde_json::from_str(r#"{"schema_version":1,"enabled":false,"rules":[]}"#)?;
+        assert_eq!(config.info_hotkey, default_info_hotkey());
+        config.info_hotkey = Some(Hotkey {
+            modifiers: 6,
+            key: 0x75,
+        });
+        config.validate()?;
+        assert_eq!(
+            serde_json::from_str::<Config>(&serde_json::to_string(&config)?)?,
+            config
+        );
+        config.hotkeys[8] = config.info_hotkey;
+        assert!(config.validate().is_err());
+        config.hotkeys[8] = None;
+        config.info_hotkey = None;
+        config.validate()?;
+        assert_eq!(
+            serde_json::from_str::<Config>(&serde_json::to_string(&config)?)?.info_hotkey,
+            None
+        );
+        Ok(())
+    }
+    #[test]
     fn overlay_duration_is_validated_and_old_settings_default(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let old = r#"{"schema_version":1,"enabled":false,"rules":[]}"#;
@@ -334,6 +376,7 @@ mod tests {
             close_to_tray: false,
             minimize_to_tray: true,
             overlay_seconds: 20,
+            info_hotkey: default_info_hotkey(),
             slots: empty_slots(),
             hotkeys: default_hotkeys(),
             rules: vec![Rule {

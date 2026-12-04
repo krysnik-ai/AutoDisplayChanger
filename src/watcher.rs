@@ -42,6 +42,7 @@ pub struct Watcher<B: DisplayBackend, W: WindowSource> {
     windows: W,
     enabled: bool,
     rules: Vec<Rule>,
+    manual_override: Option<Rule>,
 }
 impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
     pub fn new(backend: B, windows: W, debounce: Duration) -> Self {
@@ -50,6 +51,7 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             windows,
             enabled: false,
             rules: Vec::new(),
+            manual_override: None,
         }
     }
     pub fn update_rules(
@@ -62,12 +64,15 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
         self.rules = rules;
         if !enabled || !self.rules.iter().any(|rule| rule.enabled) {
             self.engine.restore_all().map_err(WatchError::Display)?;
+            self.manual_override = None;
         }
         Ok(())
     }
     pub fn tick(&mut self, now: Instant) -> Result<(), WatchError<B::Error, W::Error>> {
         if !self.enabled || !self.rules.iter().any(|rule| rule.enabled) {
-            return self.engine.restore_all().map_err(WatchError::Display);
+            self.engine.restore_all().map_err(WatchError::Display)?;
+            self.manual_override = None;
+            return Ok(());
         }
         let snapshot = self.windows.windows().map_err(WatchError::Windows)?;
         let active = self.engine.active().map(|r| r.executable.as_str());
@@ -76,15 +81,28 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             // An unknown visible process could be tracked; never treat this as all windows closed.
             return Err(WatchError::IncompleteWindows);
         }
-        self.engine.observe(rule, now).map_err(WatchError::Display)
+        if rule.is_some() && rule == self.manual_override.as_ref() {
+            // Keep the manual choice while the same profile remains selected, but forget
+            // brief competing candidates so debounce starts afresh on a real transition.
+            self.engine.cancel_pending();
+            return Ok(());
+        }
+        self.engine
+            .observe(rule, now)
+            .map_err(WatchError::Display)?;
+        if self.manual_override.is_some() && self.engine.active() != self.manual_override.as_ref() {
+            self.manual_override = None;
+        }
+        Ok(())
     }
-    /// Manual changes are immediate and permanent; no preview or rollback timer.
-    /// Do not compete with an enabled automatic profile or outstanding restoration.
+    /// Applies immediately. An override on the active profile's display lasts until
+    /// that profile changes; the automatic profile's original baseline is retained.
     pub fn apply_manual(&mut self, display: &str, mode: &Mode) -> Result<(), String> {
-        if self.enabled || self.engine.pending_restores() != 0 {
-            return Err(
-                "Сначала отключите автопереключение и дождитесь восстановления режима".into(),
-            );
+        // Before manual changes, finish an abandoned/disabled profile restoration.
+        if (!self.enabled || self.engine.active().is_none()) && self.engine.pending_restores() != 0
+        {
+            self.engine.restore_all().map_err(|e| e.to_string())?;
+            self.manual_override = None;
         }
         if display.trim().is_empty() || !mode.valid() {
             return Err("Недопустимый дисплей или режим".into());
@@ -97,11 +115,17 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
                 Err(restore) => Err(format!("Не удалось применить режим: {error}; восстановление тоже не удалось: {restore}")),
             };
         }
+        if let Some(active) = self.engine.active().filter(|r| r.display_id == display) {
+            self.manual_override = Some(active.clone());
+            self.engine.cancel_pending();
+        }
         Ok(())
     }
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.enabled = false;
-        self.engine.restore_all().map_err(|e| e.to_string())
+        self.engine.restore_all().map_err(|e| e.to_string())?;
+        self.manual_override = None;
+        Ok(())
     }
     pub fn engine(&self) -> &Engine<B> {
         &self.engine
@@ -197,37 +221,150 @@ mod tests {
         assert_eq!(watcher.engine().backend().changes, 2);
     }
     #[test]
-    fn manual_change_requires_disabled_watcher_and_becomes_new_baseline() {
-        let original = mode(1920);
+    fn manual_while_enabled_without_active_profile_becomes_baseline() {
         let manual = mode(1600);
-        let game = mode(1280);
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
         };
         let mut watcher = Watcher::new(
             Display {
-                mode: original.clone(),
+                mode: mode(1920),
                 changes: 0,
             },
-            Source(VecDeque::from([Ok(vec![window])])),
+            Source(VecDeque::from([Ok(vec![window]), Ok(vec![])])),
             Duration::ZERO,
         );
         let rule = Rule {
             executable: r"C:\app.exe".into(),
             display_id: "screen".into(),
-            mode: game.clone(),
+            mode: mode(1280),
             enabled: true,
         };
         assert!(watcher.update_rules(true, vec![rule]).is_ok());
-        assert!(watcher.apply_manual("screen", &manual).is_err());
-        assert!(watcher.tick(Instant::now()).is_ok());
-        assert!(watcher.update_rules(false, vec![]).is_ok());
-        assert_eq!(watcher.engine().backend().mode, original);
         assert!(watcher.apply_manual("screen", &manual).is_ok());
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        assert!(watcher.tick(Instant::now()).is_ok());
         assert_eq!(watcher.engine().backend().mode, manual);
-        assert!(watcher.shutdown().is_ok());
-        assert_eq!(watcher.engine().backend().mode, manual);
+    }
+    #[test]
+    fn manual_override_stays_until_profile_changes_then_restores_original() {
+        let window = |path: &str| Window {
+            executable: Executable::Path(path.into()),
+            foreground: true,
+        };
+        let a = Rule {
+            executable: r"C:\a.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        let b = Rule {
+            executable: r"C:\b.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1024),
+            enabled: true,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Source(VecDeque::from([
+                Ok(vec![window(r"C:\a.exe")]),
+                Ok(vec![window(r"C:\a.exe")]),
+                Ok(vec![window(r"C:\b.exe")]),
+                Ok(vec![]),
+            ])),
+            Duration::ZERO,
+        );
+        assert!(watcher.update_rules(true, vec![a, b]).is_ok());
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert!(watcher.apply_manual("screen", &mode(1600)).is_ok());
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1600));
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1024));
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
+    }
+    #[test]
+    fn transient_profile_does_not_cancel_manual_override() {
+        let a = Rule {
+            executable: r"C:\a.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        let b = Rule {
+            executable: r"C:\b.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1024),
+            enabled: true,
+        };
+        let w = |path: &str| Window {
+            executable: Executable::Path(path.into()),
+            foreground: true,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Source(VecDeque::from([
+                Ok(vec![w(r"C:\a.exe")]),
+                Ok(vec![w(r"C:\a.exe")]),
+                Ok(vec![w(r"C:\b.exe")]),
+                Ok(vec![w(r"C:\a.exe")]),
+                Ok(vec![w(r"C:\b.exe")]),
+                Ok(vec![w(r"C:\b.exe")]),
+            ])),
+            Duration::from_secs(1),
+        );
+        let t = Instant::now();
+        assert!(watcher.update_rules(true, vec![a, b]).is_ok());
+        assert!(watcher.tick(t).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(1)).is_ok());
+        assert!(watcher.apply_manual("screen", &mode(1600)).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(2)).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(3)).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(4)).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1600));
+        assert!(watcher.tick(t + Duration::from_secs(5)).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1024));
+    }
+    #[test]
+    fn manual_override_is_restored_on_disable_or_shutdown() {
+        for shutdown in [false, true] {
+            let rule = Rule {
+                executable: r"C:\a.exe".into(),
+                display_id: "screen".into(),
+                mode: mode(1280),
+                enabled: true,
+            };
+            let window = Window {
+                executable: Executable::Path(r"C:\a.exe".into()),
+                foreground: true,
+            };
+            let mut watcher = Watcher::new(
+                Display {
+                    mode: mode(1920),
+                    changes: 0,
+                },
+                Source(VecDeque::from([Ok(vec![window])])),
+                Duration::ZERO,
+            );
+            assert!(watcher.update_rules(true, vec![rule]).is_ok());
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert!(watcher.apply_manual("screen", &mode(1600)).is_ok());
+            if shutdown {
+                assert!(watcher.shutdown().is_ok());
+            } else {
+                assert!(watcher.update_rules(false, vec![]).is_ok());
+            }
+            assert_eq!(watcher.engine().backend().mode, mode(1920));
+        }
     }
     #[test]
     fn incomplete_enumeration_still_applies_known_matches_and_never_restores_on_unknown() {

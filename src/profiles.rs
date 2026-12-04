@@ -193,6 +193,11 @@ impl<B: DisplayBackend> Engine<B> {
     pub fn pending_restores(&self) -> usize {
         self.originals.len()
     }
+    /// A manually overridden active profile remained selected, so cancel transient changes.
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.pending_since = None;
+    }
 
     /// A null candidate means there are no eligible windows. Enumeration failures must NOT be
     /// converted to an empty list by callers: doing so can restore while a window still exists.

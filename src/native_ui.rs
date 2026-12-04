@@ -22,8 +22,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT,
+    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -47,6 +46,7 @@ const ID_MINIMIZE_TRAY: u16 = 114;
 const ID_STARTUP_ADD: u16 = 115;
 const ID_STARTUP_REMOVE: u16 = 116;
 const ID_OVERLAY_SECONDS: u16 = 117;
+const ID_INFO_KEY: u16 = 118;
 const ID_SLOT_BASE: u16 = 120;
 const ID_KEY_BASE: u16 = 130;
 const ID_SLOT_PAGE: u16 = 140;
@@ -398,27 +398,18 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
     close_info_windows(owner);
     for (index, display) in displays.iter().enumerate() {
         let mode = &display.current_mode;
-        let caption = wide(&format!(
-            "Дисплей {}: {}\r\n{} × {}  |  {:.2} Гц\r\nПоложение: {}, {}",
-            index + 1,
-            display.friendly_name,
-            mode.width,
-            mode.height,
-            f64::from(mode.refresh_num) / f64::from(mode.refresh_den),
-            display.desktop_x,
-            display.desktop_y
-        ));
-        // SAFETY: the static class and UTF-16 caption are valid; this unowned popup remains on this thread.
+        let caption = wide("");
+        // SAFETY: this unowned, non-activating popup and its children are owned by the GUI thread.
         let created = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("STATIC"),
                 PCWSTR(caption.as_ptr()),
                 WS_POPUP | WS_BORDER,
-                display.desktop_x.saturating_add(30),
-                display.desktop_y.saturating_add(30),
-                400,
-                95,
+                display.desktop_x.saturating_add(16),
+                display.desktop_y.saturating_add(16),
+                370,
+                185,
                 None,
                 None,
                 instance,
@@ -433,10 +424,67 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
             }
         };
         INFO_WINDOWS.with(|windows| windows.borrow_mut().push(window));
-        // SAFETY: shared stock font is not owned by the popup; ShowWindow does not activate it.
+        let rows = [
+            ("Разрешение", format!("{} × {}", mode.width, mode.height)),
+            (
+                "Частота",
+                format!(
+                    "{:.2} Гц",
+                    f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
+                ),
+            ),
+            ("Масштаб DPI", "—".into()),
+            ("Масштабирование", "—".into()),
+            ("Ориентация", "—".into()),
+        ];
+        let contents = (|| -> windows::core::Result<()> {
+            control(
+                window,
+                instance,
+                w!("STATIC"),
+                &format!("Дисплей {}", index + 1),
+                0,
+                WINDOW_STYLE(0),
+                (12, 10, 335, 22),
+            )?;
+            control(
+                window,
+                instance,
+                w!("STATIC"),
+                "────────────────────────────────────────",
+                0,
+                WINDOW_STYLE(0),
+                (12, 30, 340, 14),
+            )?;
+            for (row, (label, value)) in rows.iter().enumerate() {
+                let y = 48 + row as i32 * 25;
+                control(
+                    window,
+                    instance,
+                    w!("STATIC"),
+                    label,
+                    0,
+                    WINDOW_STYLE(0),
+                    (12, y, 170, 22),
+                )?;
+                control(
+                    window,
+                    instance,
+                    w!("STATIC"),
+                    value,
+                    0,
+                    WINDOW_STYLE(0),
+                    (190, y, 160, 22),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = contents {
+            close_info_windows(owner);
+            return Err(io::Error::other(error));
+        }
+        // SAFETY: popup is live on this GUI thread and must not steal focus.
         unsafe {
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            send(window, WM_SETFONT, font.0 as usize, 1);
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         }
     }
@@ -455,27 +503,40 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
 }
 struct InfoHotkey {
     hwnd: HWND,
-    active: bool,
+    active: Option<Hotkey>,
 }
 impl InfoHotkey {
     fn new(hwnd: HWND) -> Self {
-        // SAFETY: ID is unique and the window belongs to this thread.
-        let active = unsafe {
-            RegisterHotKey(
-                hwnd,
-                HOTKEY_INFO,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(b'I'),
-            )
+        Self { hwnd, active: None }
+    }
+    fn sync(&mut self, wanted: Option<Hotkey>) -> bool {
+        if self.active == wanted {
+            return true;
         }
-        .is_ok();
-        Self { hwnd, active }
+        self.remove();
+        let Some(key) = wanted else {
+            return true;
+        };
+        // SAFETY: ID is unique, the window belongs to this thread, and the hotkey is validated.
+        let result = unsafe {
+            RegisterHotKey(
+                self.hwnd,
+                HOTKEY_INFO,
+                HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT,
+                key.key,
+            )
+        };
+        if result.is_ok() {
+            self.active = Some(key);
+            true
+        } else {
+            false
+        }
     }
     fn remove(&mut self) {
-        if self.active {
+        if self.active.take().is_some() {
             // SAFETY: this ID was registered for this window by this GUI thread.
             let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_INFO) };
-            self.active = false;
         }
     }
 }
@@ -591,6 +652,7 @@ struct Ui {
     close_tray: HWND,
     minimize_tray: HWND,
     overlay_seconds: HWND,
+    info_key_button: HWND,
     displays: HWND,
     modes: HWND,
     list: HWND,
@@ -746,14 +808,23 @@ impl Ui {
         ] {
             send(control, BM_SETCHECK, usize::from(checked), 0);
         }
-        send(
-            self.overlay_seconds,
-            CB_SETCURSEL,
-            usize::from(self.config.overlay_seconds - 1),
-            0,
-        );
+        let text = wide(&self.config.overlay_seconds.to_string());
+        // SAFETY: edit control is live and the text is NUL-terminated for this synchronous call.
+        unsafe {
+            let _ = SetWindowTextW(self.overlay_seconds, PCWSTR(text.as_ptr()));
+        }
     }
     fn refresh_slots(&mut self) {
+        let info_label = if self.capture == Some(SLOT_COUNT) {
+            "Нажмите клавиши…".to_owned()
+        } else {
+            hotkey_label(self.config.info_hotkey)
+        };
+        let text = wide(&format!("Сведения: {info_label}"));
+        // SAFETY: the live button consumes the NUL-terminated text synchronously.
+        unsafe {
+            let _ = SetWindowTextW(self.info_key_button, PCWSTR(text.as_ptr()));
+        }
         for (visible, button) in self.slot_buttons.iter().enumerate() {
             let index = self.slot_page * PAGE_SIZE + visible;
             let label = match &self.config.slots[index] {
@@ -785,6 +856,9 @@ impl Ui {
         if self.capture.is_some() {
             return;
         }
+        if !self.info_hotkey.sync(self.config.info_hotkey) {
+            self.error("Не удалось зарегистрировать сочетание сведений о дисплеях: возможно, оно занято. Кнопка и меню остаются доступны.");
+        }
         let failed = self.hotkeys.sync(&self.config.slots, &self.config.hotkeys);
         if !failed.is_empty() {
             self.error(format!("Не удалось зарегистрировать сочетания для слотов {failed:?}: они могут быть заняты другой программой."));
@@ -804,13 +878,13 @@ impl Ui {
             return;
         };
         CAPTURE_ACTIVE.with(|active| active.set(false));
-        self.info_hotkey = InfoHotkey::new(self.hwnd);
-        if !self.info_hotkey.active {
-            self.error("Не удалось восстановить Ctrl+Alt+I для сведений о дисплеях.");
-        }
         if let Some(key) = value {
             let previous = self.config.clone();
-            self.config.hotkeys[index] = key;
+            if index == SLOT_COUNT {
+                self.config.info_hotkey = key;
+            } else {
+                self.config.hotkeys[index] = key;
+            }
             self.commit(previous);
         } else {
             self.refresh_slots();
@@ -836,7 +910,7 @@ impl Ui {
         }
         let key = Hotkey { modifiers, key: vk };
         if !key.valid() {
-            self.error("Удерживайте Ctrl, Alt, Shift или Win и нажмите клавишу. F12 и Ctrl+Alt+I зарезервированы. Esc — отмена, Backspace — очистка.");
+            self.error("Удерживайте Ctrl, Alt, Shift или Win и нажмите клавишу. F12 зарезервирована. Esc — отмена, Backspace — очистка.");
             // SAFETY: restore keyboard focus after the informational dialog.
             let _ = unsafe { SetFocus(self.hwnd) };
             return;
@@ -844,11 +918,6 @@ impl Ui {
         self.finish_capture(Some(Some(key)));
     }
     fn apply_target(&mut self, display: String, mode: Mode) -> io::Result<()> {
-        if self.config.enabled {
-            return Err(io::Error::other(
-                "Сначала отключите автопереключение и дождитесь восстановления режима.",
-            ));
-        }
         let reply = self
             .service
             .apply_manual(display, mode)
@@ -871,14 +940,28 @@ impl Ui {
         if id == ID_DISPLAYS && event as u32 == CBN_SELCHANGE {
             return self.update_modes();
         }
-        if id == ID_OVERLAY_SECONDS && event as u32 == CBN_SELCHANGE {
-            let selected = send(self.overlay_seconds, CB_GETCURSEL, 0, 0);
-            if !(0..20).contains(&selected) {
-                return Err(io::Error::other("Недопустимое время оверлея"));
+        if id == ID_OVERLAY_SECONDS && event as u32 == EN_KILLFOCUS {
+            let mut text = [0u16; 16];
+            // SAFETY: edit is live and text is a writable buffer.
+            let count = unsafe { GetWindowTextW(self.overlay_seconds, &mut text) };
+            let value = String::from_utf16_lossy(&text[..count.max(0) as usize]);
+            match value.parse::<u8>() {
+                Ok(seconds) if (1..=20).contains(&seconds) => {
+                    let previous = self.config.clone();
+                    self.config.overlay_seconds = seconds;
+                    if self.config != previous {
+                        self.commit(previous);
+                    }
+                }
+                _ => {
+                    self.refresh_checkboxes();
+                    return Err(io::Error::other("Введите время от 1 до 20 секунд."));
+                }
             }
-            let previous = self.config.clone();
-            self.config.overlay_seconds = selected as u8 + 1;
-            self.commit(previous);
+            return Ok(());
+        }
+        if id == ID_INFO_KEY && event == 0 {
+            self.begin_capture(SLOT_COUNT);
             return Ok(());
         }
         if id == ID_SLOT_PAGE && event as u32 == CBN_SELCHANGE {
@@ -1090,7 +1173,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             900,
-            650,
+            680,
             None,
             None,
             instance,
@@ -1127,15 +1210,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let overlay_seconds = control(
         hwnd,
         instance,
-        w!("COMBOBOX"),
-        "",
+        w!("EDIT"),
+        "5",
         ID_OVERLAY_SECONDS,
-        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-        (755, 36, 95, 250),
+        WINDOW_STYLE(ES_NUMBER as u32) | WS_BORDER | WS_TABSTOP,
+        (755, 36, 50, 27),
     )?;
-    for seconds in 1..=20 {
-        add_text(overlay_seconds, CB_ADDSTRING, &format!("{seconds} сек."))?;
-    }
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "сек.",
+        0,
+        WINDOW_STYLE(0),
+        (812, 40, 40, 22),
+    )?;
     let _ = control(
         hwnd,
         instance,
@@ -1303,6 +1392,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
         (490, 550, 240, 25),
     )?;
+    let info_key_button = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Сведения: Ctrl+Alt+I",
+        ID_INFO_KEY,
+        WS_TABSTOP,
+        (20, 585, 300, 27),
+    )?;
+    let _ = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Назначить: нажмите кнопку и сочетание; Esc — отмена, Backspace — удалить",
+        0,
+        WINDOW_STYLE(0),
+        (330, 590, 520, 22),
+    )?;
     let service = Service::start_windows(Duration::from_millis(350), Duration::from_millis(250))?;
     let mut ui = Ui {
         hwnd,
@@ -1310,6 +1417,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         close_tray,
         minimize_tray,
         overlay_seconds,
+        info_key_button,
         displays,
         modes,
         list,
@@ -1338,11 +1446,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Tray::new(hwnd, icon) {
         Ok(tray) => ui.tray = Some(tray),
         Err(error) => ui.error(format!("{error}. Закрытие окна завершит программу.")),
-    }
-    if !ui.info_hotkey.active {
-        ui.error(
-            "Не удалось зарегистрировать Ctrl+Alt+I. Оверлей можно открыть кнопкой или через трей.",
-        );
     }
     ui.refresh_list()?;
     ui.refresh_slots();
