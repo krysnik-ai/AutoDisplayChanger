@@ -14,8 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateRoundRectRgn, DeleteObject, GetStockObject, SetWindowRgn, COLOR_WINDOW,
+    DEFAULT_GUI_FONT, HBRUSH, HFONT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -77,6 +80,7 @@ thread_local! {
     static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static HOTKEYS_BLOCKED: Cell<bool> = const { Cell::new(false) };
     static INFO_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static INFO_FONTS: RefCell<Vec<HFONT>> = const { RefCell::new(Vec::new()) };
     static INFO_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -386,6 +390,15 @@ fn close_info_windows(owner: HWND) {
             }
         }
     });
+    // Fonts are not owned by child controls; destroy them only after all windows are gone.
+    INFO_FONTS.with(|fonts| {
+        for font in fonts.borrow_mut().drain(..) {
+            // SAFETY: font was created by CreateFontW and is no longer selected by a live control.
+            unsafe {
+                let _ = DeleteObject(font);
+            }
+        }
+    });
 }
 fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Result<()> {
     if !(1..=20).contains(&seconds) {
@@ -396,20 +409,20 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
         return Err(io::Error::other("Нет активных дисплеев"));
     }
     close_info_windows(owner);
-    for (index, display) in displays.iter().enumerate() {
+    for display in &displays {
         let mode = &display.current_mode;
         let caption = wide("");
         // SAFETY: this unowned, non-activating popup and its children are owned by the GUI thread.
         let created = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 w!("STATIC"),
                 PCWSTR(caption.as_ptr()),
-                WS_POPUP | WS_BORDER,
+                WS_POPUP,
                 display.desktop_x.saturating_add(16),
                 display.desktop_y.saturating_add(16),
-                370,
-                185,
+                390,
+                140,
                 None,
                 None,
                 instance,
@@ -424,58 +437,63 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
             }
         };
         INFO_WINDOWS.with(|windows| windows.borrow_mut().push(window));
+        // SAFETY: the region is owned by us until SetWindowRgn succeeds; Windows owns it afterwards.
+        let region = unsafe { CreateRoundRectRgn(0, 0, 391, 141, 22, 22) };
+        if region.is_invalid() {
+            close_info_windows(owner);
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: window and region are live, and true requests immediate redraw.
+        if unsafe { SetWindowRgn(window, region, true) } == 0 {
+            // SAFETY: ownership was not transferred because SetWindowRgn failed.
+            unsafe {
+                let _ = DeleteObject(region);
+            }
+            close_info_windows(owner);
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: window uses WS_EX_LAYERED; 225/255 opacity applies to the entire popup.
+        if let Err(error) =
+            unsafe { SetLayeredWindowAttributes(window, COLORREF(0), 225, LWA_ALPHA) }
+        {
+            close_info_windows(owner);
+            return Err(io::Error::other(error));
+        }
+        // SAFETY: parameters describe a standard Segoe UI font; the returned handle is owned.
+        let font =
+            unsafe { CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")) };
+        if font.is_invalid() {
+            close_info_windows(owner);
+            return Err(io::Error::last_os_error());
+        }
+        INFO_FONTS.with(|fonts| fonts.borrow_mut().push(font));
+        let title = match (display.display_number, display.friendly_name.trim()) {
+            (Some(number), "") => format!("Монитор {number}"),
+            (Some(number), name) => format!("Монитор {number}: {name}"),
+            (None, "") => "Монитор".to_owned(),
+            (None, name) => format!("Монитор: {name}"),
+        };
         let rows = [
-            ("Разрешение", format!("{} × {}", mode.width, mode.height)),
-            (
-                "Частота",
-                format!(
-                    "{:.2} Гц",
-                    f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
-                ),
+            title,
+            format!("Разрешение: {} × {}", mode.width, mode.height),
+            format!(
+                "Частота: {:.2} Гц",
+                f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
             ),
-            ("Масштаб DPI", "—".into()),
-            ("Масштабирование", "—".into()),
-            ("Ориентация", "—".into()),
         ];
         let contents = (|| -> windows::core::Result<()> {
-            control(
-                window,
-                instance,
-                w!("STATIC"),
-                &format!("Дисплей {}", index + 1),
-                0,
-                WINDOW_STYLE(0),
-                (12, 10, 335, 22),
-            )?;
-            control(
-                window,
-                instance,
-                w!("STATIC"),
-                "────────────────────────────────────────",
-                0,
-                WINDOW_STYLE(0),
-                (12, 30, 340, 14),
-            )?;
-            for (row, (label, value)) in rows.iter().enumerate() {
-                let y = 48 + row as i32 * 25;
-                control(
+            for (row, text) in rows.iter().enumerate() {
+                let child = control(
                     window,
                     instance,
                     w!("STATIC"),
-                    label,
+                    text,
                     0,
                     WINDOW_STYLE(0),
-                    (12, y, 170, 22),
+                    (18, 18 + row as i32 * 35, 354, 29),
                 )?;
-                control(
-                    window,
-                    instance,
-                    w!("STATIC"),
-                    value,
-                    0,
-                    WINDOW_STYLE(0),
-                    (190, y, 160, 22),
-                )?;
+                // SAFETY: font remains owned by INFO_FONTS until all popup children are destroyed.
+                send(child, WM_SETFONT, font.0 as usize, 1);
             }
             Ok(())
         })();

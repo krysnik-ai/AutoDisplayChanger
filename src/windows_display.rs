@@ -27,6 +27,8 @@ pub struct ActiveDisplay {
     /// Windows monitor device path, which may change after physical reconnection or driver changes.
     pub id: String,
     pub friendly_name: String,
+    /// GDI DISPLAY number when available (may differ from Windows Settings identification).
+    pub display_number: Option<u32>,
     pub current_mode: Mode,
     pub desktop_x: i32,
     pub desktop_y: i32,
@@ -144,6 +146,10 @@ fn read_display(
     Ok(ActiveDisplay {
         id,
         friendly_name: from_wide(&name.monitorFriendlyDeviceName),
+        display_number: gdi_name(path).ok().and_then(|name| {
+            name.rsplit_once("DISPLAY")
+                .and_then(|(_, number)| number.parse::<u32>().ok())
+        }),
         current_mode: mode,
         desktop_x: source.position.x,
         desktop_y: source.position.y,
