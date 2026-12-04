@@ -1,0 +1,58 @@
+name: Build experimental Windows application
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Prepare files and SHA256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory release -Force | Out-Null
+          Copy-Item target/release/autodisplaychanger.exe release/AutoDisplayChanger.exe
+          Copy-Item LICENSE.txt,ADDITIONAL_TERMS.txt,README.md release/
+          $hash = (Get-FileHash release/AutoDisplayChanger.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText('release/SHA256SUMS.txt', "$hash  AutoDisplayChanger.exe`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoDisplayChanger-experimental-Windows
+          path: release/
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AutoDisplayChanger-experimental-Windows
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          body: |
+            Experimental, incomplete Rust port. Not validated on real Windows display hardware.
+            See README.md for missing functionality, limitations, attribution and license.
+          files: |
+            release/AutoDisplayChanger.exe
+            release/SHA256SUMS.txt
+            release/LICENSE.txt
+            release/ADDITIONAL_TERMS.txt
+            release/README.md
