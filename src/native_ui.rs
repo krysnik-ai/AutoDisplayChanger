@@ -1124,7 +1124,7 @@ impl Ui {
                 }
             }
             ID_ABOUT => {
-                let _ = message(self.hwnd, "AutoDisplayChanger — нативная программа для управления режимами дисплеев. Код создан с использованием LLM.\n\nМодифицированная версия, не оригинальная программа Display Hot Keys; авторы изменений не являются оригинальными разработчиками. Оригинальный разработчик: Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL-3.0-only и дополнительные условия; см. LICENSE.txt и ADDITIONAL_TERMS.txt.", MB_OK);
+                let _ = message(self.hwnd, "AutoDisplayChanger — неофициальная модифицированная версия Display Hot Keys; это не оригинальное программное обеспечение. Автор изменений krysnik-ai не является оригинальным автором Display Hot Keys.\n\nИзменено krysnik-ai: 4 декабря 2026 года. Код создан с использованием LLM.\n\nОригинальный разработчик Display Hot Keys: Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nРаспространяется по GPL версии 3 и дополнительным условиям; см. LICENSE.txt и ADDITIONAL_TERMS.txt. Без каких-либо гарантий.", MB_OK);
                 return Ok(());
             }
             ID_REFRESH => return self.update_displays(),

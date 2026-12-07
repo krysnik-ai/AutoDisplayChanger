@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .set("OriginalFilename", "AutoDisplayChanger.exe")
             .set(
                 "LegalCopyright",
-                "Unofficial modified version; original Display Hot Keys by Jonathan R. Miller",
+                "Copyright © 2024-2026 Jonathan R. Miller; modified by krysnik-ai",
             )
             .compile()?;
     }
