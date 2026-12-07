@@ -10,6 +10,8 @@ pub struct WindowSnapshot {
     pub windows: Vec<Window>,
     /// False if at least one visible window process could not be identified.
     pub complete: bool,
+    /// True when the foreground window's process was identified or is this application.
+    pub foreground_complete: bool,
 }
 pub trait WindowSource {
     type Error: fmt::Display;
@@ -41,6 +43,7 @@ pub struct Watcher<B: DisplayBackend, W: WindowSource> {
     engine: Engine<B>,
     windows: W,
     enabled: bool,
+    restore_on_focus_loss: bool,
     rules: Vec<Rule>,
     manual_override: Option<Rule>,
 }
@@ -50,6 +53,7 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             engine: Engine::new(backend, debounce),
             windows,
             enabled: false,
+            restore_on_focus_loss: false,
             rules: Vec::new(),
             manual_override: None,
         }
@@ -68,6 +72,12 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
         }
         Ok(())
     }
+    pub fn set_restore_on_focus_loss(&mut self, enabled: bool) {
+        if self.restore_on_focus_loss != enabled {
+            self.engine.cancel_pending();
+            self.restore_on_focus_loss = enabled;
+        }
+    }
     pub fn tick(&mut self, now: Instant) -> Result<(), WatchError<B::Error, W::Error>> {
         if !self.enabled || !self.rules.iter().any(|rule| rule.enabled) {
             self.engine.restore_all().map_err(WatchError::Display)?;
@@ -76,8 +86,24 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
         }
         let snapshot = self.windows.windows().map_err(WatchError::Windows)?;
         let active = self.engine.active().map(|r| r.executable.as_str());
-        let rule = select_rule(&self.rules, &snapshot.windows, active);
-        if rule.is_none() && !snapshot.complete {
+        let focused: Vec<_> = snapshot
+            .windows
+            .iter()
+            .filter(|w| w.foreground)
+            .cloned()
+            .collect();
+        let candidates = if self.restore_on_focus_loss {
+            &focused
+        } else {
+            &snapshot.windows
+        };
+        let rule = select_rule(&self.rules, candidates, active);
+        let complete = if self.restore_on_focus_loss {
+            snapshot.foreground_complete
+        } else {
+            snapshot.complete
+        };
+        if rule.is_none() && !complete {
             // An unknown visible process could be tracked; never treat this as all windows closed.
             return Err(WatchError::IncompleteWindows);
         }
@@ -173,6 +199,7 @@ mod tests {
                 .map(|windows| WindowSnapshot {
                     windows,
                     complete: true,
+                    foreground_complete: true,
                 })
         }
     }
@@ -183,6 +210,87 @@ mod tests {
             refresh_num: 60,
             refresh_den: 1,
         }
+    }
+    #[test]
+    fn focus_policy_restores_on_unmatched_focus_and_resumes() {
+        let w = |focused| Window {
+            executable: Executable::Path(r"C:\app.exe".into()),
+            foreground: focused,
+        };
+        let rule = Rule {
+            executable: r"C:\app.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Source(VecDeque::from([
+                Ok(vec![w(true)]),
+                Ok(vec![w(false)]),
+                Ok(vec![w(true)]),
+                Ok(vec![w(false)]),
+            ])),
+            Duration::ZERO,
+        );
+        assert!(watcher.update_rules(true, vec![rule]).is_ok());
+        watcher.set_restore_on_focus_loss(true);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        watcher.set_restore_on_focus_loss(false);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+    }
+    #[test]
+    fn unreadable_foreground_never_triggers_restoration() {
+        struct Partial(VecDeque<WindowSnapshot>);
+        impl WindowSource for Partial {
+            type Error = &'static str;
+            fn windows(&mut self) -> Result<WindowSnapshot, Self::Error> {
+                self.0.pop_front().ok_or("missing")
+            }
+        }
+        let window = Window {
+            executable: Executable::Path(r"C:\app.exe".into()),
+            foreground: true,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Partial(VecDeque::from([
+                WindowSnapshot {
+                    windows: vec![window],
+                    complete: true,
+                    foreground_complete: true,
+                },
+                WindowSnapshot {
+                    windows: vec![],
+                    complete: false,
+                    foreground_complete: false,
+                },
+            ])),
+            Duration::ZERO,
+        );
+        let rule = Rule {
+            executable: r"C:\app.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        assert!(watcher.update_rules(true, vec![rule]).is_ok());
+        watcher.set_restore_on_focus_loss(true);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert!(watcher.tick(Instant::now()).is_err());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
     }
     #[test]
     fn enumeration_error_never_means_all_windows_closed() {
@@ -390,14 +498,17 @@ mod tests {
                 WindowSnapshot {
                     windows: vec![window],
                     complete: false,
+                    foreground_complete: true,
                 },
                 WindowSnapshot {
                     windows: vec![],
                     complete: false,
+                    foreground_complete: true,
                 },
                 WindowSnapshot {
                     windows: vec![],
                     complete: true,
+                    foreground_complete: true,
                 },
             ])),
             Duration::ZERO,

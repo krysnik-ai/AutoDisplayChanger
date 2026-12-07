@@ -3,8 +3,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("assets/autodisplaychanger.ico")
-            .set("ProductName", "AutoDisplayChanger (Experimental)")
-            .set("FileDescription", "AutoDisplayChanger (Experimental)")
+            .set("ProductName", "AutoDisplayChanger")
+            .set("FileDescription", "AutoDisplayChanger")
             .set("OriginalFilename", "AutoDisplayChanger.exe")
             .set(
                 "LegalCopyright",

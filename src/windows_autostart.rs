@@ -1,103 +1,125 @@
-//! Opt-in per-user elevated logon task, implemented through the system's schtasks.exe.
-//! No command shell is used and an existing task is never overwritten.
-use crate::autostart::{self, TASK_MARKER};
-use std::io::{self, Write};
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+//! Per-user logon startup via HKCU Run. No elevation and no shell interpolation.
+use std::io;
+use windows::core::w;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
+};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-fn system_program(name: &str) -> io::Result<PathBuf> {
-    let mut buffer = vec![0u16; 32768];
-    // SAFETY: the writable buffer is valid and covers the advertised length.
-    let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
-    if len == 0 || len >= buffer.len() {
-        return Err(io::Error::last_os_error());
+struct Key(HKEY);
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: this handle was returned by RegOpenKeyExW and is owned by this object.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
     }
-    let dir = String::from_utf16(&buffer[..len]).map_err(io::Error::other)?;
-    Ok(PathBuf::from(dir).join(name))
 }
-fn execute(name: &str, args: &[&str]) -> io::Result<Output> {
-    Command::new(system_program(name)?)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-}
-fn require_success(output: Output, action: &str) -> io::Result<Output> {
-    if output.status.success() {
-        Ok(output)
+fn key(write: bool) -> io::Result<Key> {
+    let mut handle = HKEY::default();
+    let access = if write {
+        KEY_QUERY_VALUE | KEY_SET_VALUE
     } else {
-        Err(io::Error::other(format!(
-            "{action}: код {}. Проверьте права администратора и Планировщик заданий.",
-            output.status
-        )))
+        KEY_QUERY_VALUE
+    };
+    // SAFETY: key path is static and the out pointer refers to valid writable storage.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            access,
+            &mut handle,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.0 as i32));
     }
+    Ok(Key(handle))
 }
-fn current_sid() -> io::Result<String> {
-    let output = require_success(
-        execute("whoami.exe", &["/user", "/fo", "csv", "/nh"])?,
-        "Не удалось определить пользователя",
-    )?;
-    autostart::sid_from_whoami(&output.stdout)
-}
-fn decoded_xml(bytes: &[u8]) -> String {
-    let is_utf16 =
-        bytes.starts_with(&[0xff, 0xfe]) || bytes.chunks_exact(2).take(20).any(|p| p[1] == 0);
-    if is_utf16 {
-        let words: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
-            .collect();
-        String::from_utf16_lossy(&words)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-/// Create only if absent; registration requiring elevation fails explicitly, without overwriting.
-pub fn enable() -> io::Result<()> {
-    let sid = current_sid()?;
-    let name = autostart::task_name(&sid)?;
-    let executable = std::env::current_exe()?;
-    let executable = executable
+fn command() -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    let path = exe
         .to_str()
-        .ok_or_else(|| io::Error::other("Путь к EXE не является корректной строкой Unicode"))?;
-    let xml = autostart::task_xml(&sid, executable)?;
-    let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(&[0xff, 0xfe])?;
-    for unit in xml.encode_utf16() {
-        file.write_all(&unit.to_le_bytes())?;
+        .ok_or_else(|| io::Error::other("Путь программы не является Unicode"))?;
+    if path.contains('"') {
+        return Err(io::Error::other("Недопустимый путь программы"));
     }
-    file.flush()?;
-    let path = file
-        .path()
-        .to_str()
-        .ok_or_else(|| io::Error::other("Путь временного файла не является строкой Unicode"))?;
-    require_success(
-        execute("schtasks.exe", &["/Create", "/TN", &name, "/XML", path])?,
-        "Не удалось создать задачу (возможно, она уже существует)",
-    )?;
-    Ok(())
+    Ok(format!("\"{path}\""))
 }
-
-/// Only remove a task containing the application's explicit ownership marker.
-pub fn disable() -> io::Result<()> {
-    let sid = current_sid()?;
-    let name = autostart::task_name(&sid)?;
-    let output = require_success(
-        execute("schtasks.exe", &["/Query", "/TN", &name, "/XML"])?,
-        "Не удалось прочитать задачу",
-    )?;
-    let marker = format!("<Description>{TASK_MARKER}</Description>");
-    if !decoded_xml(&output.stdout).contains(&marker) {
-        return Err(io::Error::other(
-            "Задача не содержит идентификатор AutoDisplayChanger; удаление запрещено",
-        ));
+fn read(key: &Key) -> io::Result<Option<String>> {
+    let mut bytes = 0u32;
+    // SAFETY: query size into an initialized out-parameter; no value buffer is passed.
+    let status = unsafe {
+        RegGetValueW(
+            key.0,
+            None,
+            w!("AutoDisplayChanger"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
-    require_success(
-        execute("schtasks.exe", &["/Delete", "/TN", &name, "/F"])?,
-        "Не удалось удалить задачу",
-    )?;
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.0 as i32));
+    }
+    if bytes > 65536 || bytes % 2 != 0 {
+        return Err(io::Error::other("Некорректная запись автозапуска"));
+    }
+    let mut data = vec![0u16; bytes as usize / 2 + 1];
+    // SAFETY: buffer holds at least `bytes` bytes and remains live for the synchronous call.
+    let status = unsafe {
+        RegGetValueW(
+            key.0,
+            None,
+            w!("AutoDisplayChanger"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.0 as i32));
+    }
+    let end = data.iter().position(|c| *c == 0).unwrap_or(data.len());
+    Ok(Some(
+        String::from_utf16(&data[..end]).map_err(io::Error::other)?,
+    ))
+}
+pub fn enabled() -> io::Result<bool> {
+    let expected = command()?;
+    Ok(read(&key(false)?)?.is_some_and(|v| v.eq_ignore_ascii_case(&expected)))
+}
+pub fn set_enabled(enabled: bool) -> io::Result<()> {
+    let key = key(true)?;
+    let expected = command()?;
+    if let Some(existing) = read(&key)? {
+        if !existing.eq_ignore_ascii_case(&expected) {
+            return Err(io::Error::other("Запись AutoDisplayChanger указывает на другой путь. Проверьте её в реестре; автоматическая замена запрещена."));
+        }
+        if enabled {
+            return Ok(());
+        }
+        // SAFETY: the key and value name are valid; ownership was checked above.
+        let status = unsafe { RegDeleteValueW(key.0, w!("AutoDisplayChanger")) };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        }
+    } else if enabled {
+        let utf16: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
+        let bytes: Vec<u8> = utf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // SAFETY: data is NUL-terminated UTF-16 and the key is open for writing.
+        let status =
+            unsafe { RegSetValueExW(key.0, w!("AutoDisplayChanger"), 0, REG_SZ, Some(&bytes)) };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        }
+    }
     Ok(())
 }

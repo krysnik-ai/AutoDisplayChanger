@@ -1,5 +1,4 @@
-//! Platform-independent core for an **incomplete** unofficial Rust port.
-//! The experimental GUI and Windows backend do not yet provide full feature parity.
+//! Platform-independent core of the unofficial AutoDisplayChanger application.
 pub mod config;
 pub mod profiles;
 
@@ -14,8 +13,6 @@ pub mod watcher;
 pub mod service;
 
 pub mod tray_behavior;
-
-pub mod autostart;
 
 #[cfg(windows)]
 pub mod windows_autostart;

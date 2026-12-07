@@ -1,4 +1,4 @@
-name: Build experimental Windows application
+name: Build Windows application
 on:
   workflow_dispatch:
   push:
@@ -30,7 +30,7 @@ jobs:
           [IO.File]::WriteAllText('release/SHA256SUMS.txt', "$hash  AutoDisplayChanger.exe`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: AutoDisplayChanger-experimental-Windows
+          name: AutoDisplayChanger-Windows
           path: release/
           if-no-files-found: error
   release:
@@ -42,14 +42,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: AutoDisplayChanger-experimental-Windows
+          name: AutoDisplayChanger-Windows
           path: release
       - uses: softprops/action-gh-release@v2
         with:
           prerelease: true
           body: |
-            Experimental, incomplete Rust port. Not validated on real Windows display hardware.
-            See README.md for missing functionality, limitations, attribution and license.
+            Native Windows display profile utility. See README.md for limitations,
+            attribution, license, and Windows verification notes.
           files: |
             release/AutoDisplayChanger.exe
             release/SHA256SUMS.txt

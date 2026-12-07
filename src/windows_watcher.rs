@@ -34,6 +34,8 @@ struct Inventory {
     windows: Vec<Window>,
     names: Option<HashMap<u32, String>>,
     incomplete: bool,
+    foreground_seen: bool,
+    foreground_incomplete: bool,
 }
 
 fn process_names() -> HashMap<u32, String> {
@@ -101,6 +103,12 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
             pid,
         )
     };
+    if root == inventory.foreground && visible && !minimized {
+        inventory.foreground_seen = true;
+        if pid == 0 {
+            inventory.foreground_incomplete = true;
+        }
+    }
     if !visible || minimized || pid == 0 || pid == inventory.self_pid {
         return BOOL(1);
     }
@@ -112,6 +120,9 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
                 Some(name) => Executable::Name(name.clone()),
                 None => {
                     inventory.incomplete = true;
+                    if root == inventory.foreground {
+                        inventory.foreground_incomplete = true;
+                    }
                     return BOOL(1);
                 }
             }
@@ -139,6 +150,8 @@ pub fn visible_windows() -> windows::core::Result<WindowSnapshot> {
         windows: Vec::new(),
         names: None,
         incomplete: false,
+        foreground_seen: false,
+        foreground_incomplete: false,
     };
     // SAFETY: EnumWindows is synchronous; inventory is live and exclusively borrowed for the call.
     unsafe {
@@ -150,5 +163,6 @@ pub fn visible_windows() -> windows::core::Result<WindowSnapshot> {
     Ok(WindowSnapshot {
         windows: inventory.windows,
         complete: !inventory.incomplete,
+        foreground_complete: inventory.foreground_seen && !inventory.foreground_incomplete,
     })
 }

@@ -46,8 +46,8 @@ const ID_APPLY: u16 = 111;
 const ID_INFO: u16 = 112;
 const ID_CLOSE_TRAY: u16 = 113;
 const ID_MINIMIZE_TRAY: u16 = 114;
-const ID_STARTUP_ADD: u16 = 115;
-const ID_STARTUP_REMOVE: u16 = 116;
+const ID_STARTUP: u16 = 115;
+const ID_FOCUS_RESTORE: u16 = 116;
 const ID_OVERLAY_SECONDS: u16 = 117;
 const ID_INFO_KEY: u16 = 118;
 const ID_SLOT_BASE: u16 = 120;
@@ -291,7 +291,7 @@ impl Tray {
         for (dst, src) in data
             .szTip
             .iter_mut()
-            .zip("AutoDisplayChanger — экспериментальная версия".encode_utf16())
+            .zip("AutoDisplayChanger".encode_utf16())
         {
             *dst = src;
         }
@@ -667,6 +667,9 @@ fn hotkey_label(key: Option<Hotkey>) -> String {
 struct Ui {
     hwnd: HWND,
     global: HWND,
+    startup: HWND,
+    focus_restore: HWND,
+    startup_enabled: bool,
     close_tray: HWND,
     minimize_tray: HWND,
     overlay_seconds: HWND,
@@ -699,7 +702,11 @@ impl Ui {
         config::save(&self.path, &self.config)?;
         let reply = self
             .service
-            .update(self.config.enabled, self.config.rules.clone())
+            .update(
+                self.config.enabled,
+                self.config.restore_on_focus_loss,
+                self.config.rules.clone(),
+            )
             .map_err(io::Error::other)?;
         self.pending.push(reply);
         Ok(())
@@ -821,6 +828,8 @@ impl Ui {
     fn refresh_checkboxes(&self) {
         for (control, checked) in [
             (self.global, self.config.enabled),
+            (self.startup, self.startup_enabled),
+            (self.focus_restore, self.config.restore_on_focus_loss),
             (self.close_tray, self.config.close_to_tray),
             (self.minimize_tray, self.config.minimize_to_tray),
         ] {
@@ -1001,6 +1010,18 @@ impl Ui {
         let previous = self.config.clone();
         match id {
             ID_ENABLE => self.config.enabled = send(self.global, BM_GETCHECK, 0, 0) == 1,
+            ID_FOCUS_RESTORE => {
+                self.config.restore_on_focus_loss = send(self.focus_restore, BM_GETCHECK, 0, 0) == 1
+            }
+            ID_STARTUP => {
+                let wanted = send(self.startup, BM_GETCHECK, 0, 0) == 1;
+                if let Err(error) = windows_autostart::set_enabled(wanted) {
+                    self.refresh_checkboxes();
+                    return Err(error);
+                }
+                self.startup_enabled = wanted;
+                return Ok(());
+            }
             ID_CLOSE_TRAY => {
                 self.config.close_to_tray = send(self.close_tray, BM_GETCHECK, 0, 0) == 1
             }
@@ -1077,29 +1098,6 @@ impl Ui {
                     }
                 }
             }
-            ID_STARTUP_ADD => {
-                if message(self.hwnd, "Создать задание автозапуска при входе текущего пользователя с максимальными доступными правами? Для настройки может потребоваться запуск от имени администратора. Задание не обновляется автоматически при перемещении EXE.", MB_YESNO | MB_ICONQUESTION) != IDYES { return Ok(()); }
-                windows_autostart::enable()?;
-                let _ = message(
-                    self.hwnd,
-                    "Задание создано. Проверьте автозапуск при следующем входе в Windows.",
-                    MB_OK,
-                );
-                return Ok(());
-            }
-            ID_STARTUP_REMOVE => {
-                if message(
-                    self.hwnd,
-                    "Удалить задание автозапуска AutoDisplayChanger для текущего пользователя?",
-                    MB_YESNO | MB_ICONQUESTION,
-                ) != IDYES
-                {
-                    return Ok(());
-                }
-                windows_autostart::disable()?;
-                let _ = message(self.hwnd, "Задание автозапуска удалено.", MB_OK);
-                return Ok(());
-            }
             ID_INFO => {
                 return show_info_windows(self.hwnd, self.instance, self.config.overlay_seconds)
             }
@@ -1126,7 +1124,7 @@ impl Ui {
                 }
             }
             ID_ABOUT => {
-                let _ = message(self.hwnd, "AutoDisplayChanger — экспериментальный незавершённый Rust-порт. Код создан с использованием LLM.\n\nМодифицированная версия, не оригинальная программа Display Hot Keys; авторы изменений не являются оригинальными разработчиками. Оригинальный разработчик: Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL-3.0-only и дополнительные условия; см. LICENSE.txt и ADDITIONAL_TERMS.txt.", MB_OK);
+                let _ = message(self.hwnd, "AutoDisplayChanger — нативная программа для управления режимами дисплеев. Код создан с использованием LLM.\n\nМодифицированная версия, не оригинальная программа Display Hot Keys; авторы изменений не являются оригинальными разработчиками. Оригинальный разработчик: Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL-3.0-only и дополнительные условия; см. LICENSE.txt и ADDITIONAL_TERMS.txt.", MB_OK);
                 return Ok(());
             }
             ID_REFRESH => return self.update_displays(),
@@ -1186,18 +1184,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("AutoDisplayChangerMain"),
-            w!("AutoDisplayChanger — экспериментальная версия"),
+            w!("AutoDisplayChanger"),
             WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             900,
-            680,
+            720,
             None,
             None,
             instance,
             None,
         )?
     };
+    let window_title = wide(&format!("AutoDisplayChanger {}", env!("CARGO_PKG_VERSION")));
+    // SAFETY: the main window is live and the UTF-16 title is valid for this call.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(window_title.as_ptr()));
+    }
     let _ = control(
         hwnd,
         instance,
@@ -1243,23 +1246,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(0),
         (812, 40, 40, 22),
     )?;
-    let _ = control(
+    let startup = control(
         hwnd,
         instance,
         w!("BUTTON"),
-        "Автозапуск +",
-        ID_STARTUP_ADD,
-        WS_TABSTOP,
-        (340, 36, 125, 27),
-    )?;
-    let _ = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Автозапуск −",
-        ID_STARTUP_REMOVE,
-        WS_TABSTOP,
-        (470, 36, 125, 27),
+        "Автозапуск",
+        ID_STARTUP,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (340, 36, 215, 27),
     )?;
     let _ = control(
         hwnd,
@@ -1428,10 +1422,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(0),
         (330, 590, 520, 22),
     )?;
+    let focus_restore = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Возвращать режим при потере фокуса",
+        ID_FOCUS_RESTORE,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (20, 620, 410, 27),
+    )?;
+    let startup_state = windows_autostart::enabled();
+    let startup_enabled = startup_state.as_ref().copied().unwrap_or(false);
     let service = Service::start_windows(Duration::from_millis(350), Duration::from_millis(250))?;
     let mut ui = Ui {
         hwnd,
         global,
+        startup,
+        focus_restore,
+        startup_enabled,
         close_tray,
         minimize_tray,
         overlay_seconds,
@@ -1456,6 +1464,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         pending: Vec::new(),
     };
     ui.refresh_checkboxes();
+    if let Err(error) = startup_state {
+        ui.error(format!("Не удалось прочитать автозапуск: {error}"));
+    }
     // SAFETY: the registered system message name is a NUL-terminated static string.
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -1472,7 +1483,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.pending.push(
         ui.service
-            .update(ui.config.enabled, ui.config.rules.clone())
+            .update(
+                ui.config.enabled,
+                ui.config.restore_on_focus_loss,
+                ui.config.rules.clone(),
+            )
             .map_err(io::Error::other)?,
     );
     // SAFETY: hwnd is a live top-level window; timer ID is private to that window, callback None uses WM_TIMER.

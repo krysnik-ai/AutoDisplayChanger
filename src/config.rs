@@ -114,6 +114,8 @@ pub struct ManualSlot {
 pub struct Config {
     pub schema_version: u32,
     pub enabled: bool,
+    #[serde(default)]
+    pub restore_on_focus_loss: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -133,6 +135,7 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION,
             enabled: false,
+            restore_on_focus_loss: false,
             close_to_tray: true,
             minimize_to_tray: false,
             overlay_seconds: default_overlay_seconds(),
@@ -241,6 +244,7 @@ mod tests {
         assert_eq!(config.slots, empty_slots());
         assert!(config.close_to_tray);
         assert!(!config.minimize_to_tray);
+        assert!(!config.restore_on_focus_loss);
         assert_eq!(config.overlay_seconds, 5);
         assert_eq!(config.hotkeys, default_hotkeys());
         config.slots[0] = Some(ManualSlot {
@@ -373,6 +377,7 @@ mod tests {
         let config = Config {
             schema_version: 1,
             enabled: true,
+            restore_on_focus_loss: true,
             close_to_tray: false,
             minimize_to_tray: true,
             overlay_seconds: 20,

@@ -15,6 +15,7 @@ type Answer = Sender<Result<(), String>>;
 enum Command {
     Update {
         enabled: bool,
+        restore_on_focus_loss: bool,
         rules: Vec<Rule>,
         response: Answer,
     },
@@ -66,12 +67,16 @@ impl Service {
                     match incoming.recv_timeout(timeout) {
                         Ok(Command::Update {
                             enabled,
+                            restore_on_focus_loss,
                             rules,
                             response,
                         }) => {
                             let result = watcher
                                 .update_rules(enabled, rules)
                                 .map_err(|e| e.to_string());
+                            if result.is_ok() {
+                                watcher.set_restore_on_focus_loss(restore_on_focus_loss);
+                            }
                             if let Err(error) = &result {
                                 notify(&outgoing, &mut last_error, Some(error));
                             }
@@ -119,12 +124,14 @@ impl Service {
     pub fn update(
         &self,
         enabled: bool,
+        restore_on_focus_loss: bool,
         rules: Vec<Rule>,
     ) -> Result<Receiver<Result<(), String>>, String> {
         let (response, reply) = mpsc::channel();
         self.commands
             .send(Command::Update {
                 enabled,
+                restore_on_focus_loss,
                 rules,
                 response,
             })
@@ -266,6 +273,7 @@ mod tests {
                     foreground: true,
                 }],
                 complete: true,
+                foreground_complete: true,
             })
         }
     }
@@ -301,7 +309,7 @@ mod tests {
             Duration::ZERO,
         )?;
         service
-            .update(true, vec![rule()])?
+            .update(true, false, vec![rule()])?
             .recv_timeout(Duration::from_secs(2))??;
         assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, mode(1280));
         service.shutdown()?;
@@ -328,11 +336,11 @@ mod tests {
             ..rule()
         };
         assert!(service
-            .update(true, vec![bad])?
+            .update(true, false, vec![bad])?
             .recv_timeout(Duration::from_secs(2))?
             .is_err());
         service
-            .update(true, vec![rule()])?
+            .update(true, false, vec![rule()])?
             .recv_timeout(Duration::from_secs(2))??;
         assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, mode(1280));
         assert!(service.shutdown().is_err());
