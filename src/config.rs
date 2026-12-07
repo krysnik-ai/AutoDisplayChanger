@@ -12,6 +12,9 @@ fn default_overlay_seconds() -> u8 {
     5
 }
 
+fn default_restore_on_minimize() -> bool {
+    true
+}
 fn default_close_to_tray() -> bool {
     true
 }
@@ -116,6 +119,8 @@ pub struct Config {
     pub enabled: bool,
     #[serde(default)]
     pub restore_on_focus_loss: bool,
+    #[serde(default = "default_restore_on_minimize")]
+    pub restore_on_minimize: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -136,6 +141,7 @@ impl Default for Config {
             schema_version: SCHEMA_VERSION,
             enabled: false,
             restore_on_focus_loss: false,
+            restore_on_minimize: true,
             close_to_tray: true,
             minimize_to_tray: false,
             overlay_seconds: default_overlay_seconds(),
@@ -245,6 +251,7 @@ mod tests {
         assert!(config.close_to_tray);
         assert!(!config.minimize_to_tray);
         assert!(!config.restore_on_focus_loss);
+        assert!(config.restore_on_minimize);
         assert_eq!(config.overlay_seconds, 5);
         assert_eq!(config.hotkeys, default_hotkeys());
         config.slots[0] = Some(ManualSlot {
@@ -378,6 +385,7 @@ mod tests {
             schema_version: 1,
             enabled: true,
             restore_on_focus_loss: true,
+            restore_on_minimize: false,
             close_to_tray: false,
             minimize_to_tray: true,
             overlay_seconds: 20,

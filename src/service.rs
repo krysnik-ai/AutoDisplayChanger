@@ -16,6 +16,7 @@ enum Command {
     Update {
         enabled: bool,
         restore_on_focus_loss: bool,
+        restore_on_minimize: bool,
         rules: Vec<Rule>,
         response: Answer,
     },
@@ -68,6 +69,7 @@ impl Service {
                         Ok(Command::Update {
                             enabled,
                             restore_on_focus_loss,
+                            restore_on_minimize,
                             rules,
                             response,
                         }) => {
@@ -76,6 +78,7 @@ impl Service {
                                 .map_err(|e| e.to_string());
                             if result.is_ok() {
                                 watcher.set_restore_on_focus_loss(restore_on_focus_loss);
+                                watcher.set_restore_on_minimize(restore_on_minimize);
                             }
                             if let Err(error) = &result {
                                 notify(&outgoing, &mut last_error, Some(error));
@@ -125,6 +128,7 @@ impl Service {
         &self,
         enabled: bool,
         restore_on_focus_loss: bool,
+        restore_on_minimize: bool,
         rules: Vec<Rule>,
     ) -> Result<Receiver<Result<(), String>>, String> {
         let (response, reply) = mpsc::channel();
@@ -132,6 +136,7 @@ impl Service {
             .send(Command::Update {
                 enabled,
                 restore_on_focus_loss,
+                restore_on_minimize,
                 rules,
                 response,
             })
@@ -271,6 +276,7 @@ mod tests {
                 windows: vec![Window {
                     executable: Executable::Path(r"C:\game.exe".into()),
                     foreground: true,
+                    minimized: false,
                 }],
                 complete: true,
                 foreground_complete: true,
@@ -309,7 +315,7 @@ mod tests {
             Duration::ZERO,
         )?;
         service
-            .update(true, false, vec![rule()])?
+            .update(true, false, true, vec![rule()])?
             .recv_timeout(Duration::from_secs(2))??;
         assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, mode(1280));
         service.shutdown()?;
@@ -336,11 +342,11 @@ mod tests {
             ..rule()
         };
         assert!(service
-            .update(true, false, vec![bad])?
+            .update(true, false, true, vec![bad])?
             .recv_timeout(Duration::from_secs(2))?
             .is_err());
         service
-            .update(true, false, vec![rule()])?
+            .update(true, false, true, vec![rule()])?
             .recv_timeout(Duration::from_secs(2))??;
         assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, mode(1280));
         assert!(service.shutdown().is_err());

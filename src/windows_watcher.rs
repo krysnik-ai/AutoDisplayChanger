@@ -109,7 +109,7 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
             inventory.foreground_incomplete = true;
         }
     }
-    if !visible || minimized {
+    if !visible {
         return BOOL(1);
     }
     if pid == 0 {
@@ -137,7 +137,8 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
     };
     inventory.windows.push(Window {
         executable,
-        foreground: root == inventory.foreground,
+        foreground: !minimized && root == inventory.foreground,
+        minimized,
     });
     BOOL(1)
 }

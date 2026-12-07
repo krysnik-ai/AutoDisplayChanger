@@ -39,6 +39,7 @@ pub struct Watcher<B: DisplayBackend, W: WindowSource> {
     windows: W,
     enabled: bool,
     restore_on_focus_loss: bool,
+    restore_on_minimize: bool,
     rules: Vec<Rule>,
     manual_override: Option<Rule>,
 }
@@ -49,6 +50,7 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             windows,
             enabled: false,
             restore_on_focus_loss: false,
+            restore_on_minimize: true,
             rules: Vec::new(),
             manual_override: None,
         }
@@ -73,6 +75,12 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             self.restore_on_focus_loss = enabled;
         }
     }
+    pub fn set_restore_on_minimize(&mut self, enabled: bool) {
+        if self.restore_on_minimize != enabled {
+            self.engine.cancel_pending();
+            self.restore_on_minimize = enabled;
+        }
+    }
     pub fn tick(&mut self, now: Instant) -> Result<(), WatchError<B::Error, W::Error>> {
         if !self.enabled || !self.rules.iter().any(|rule| rule.enabled) {
             self.engine.restore_all().map_err(WatchError::Display)?;
@@ -88,18 +96,31 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             }
         };
         let active = self.engine.active().map(|r| r.executable.as_str());
-        let focused: Vec<_> = snapshot
+        let visible: Vec<_> = snapshot
             .windows
             .iter()
-            .filter(|w| w.foreground)
+            .filter(|w| !w.minimized)
             .cloned()
             .collect();
+        let focused: Vec<_> = visible.iter().filter(|w| w.foreground).cloned().collect();
         let candidates = if self.restore_on_focus_loss {
             &focused
         } else {
-            &snapshot.windows
+            &visible
         };
-        let rule = select_rule(&self.rules, candidates, active);
+        let mut rule = select_rule(&self.rules, candidates, active);
+        // When disabled, retain only an already-active profile whose window is minimized.
+        // A different visible profile always takes priority. Focus-loss restoration overrides this option.
+        if rule.is_none() && !self.restore_on_focus_loss && !self.restore_on_minimize {
+            let minimized: Vec<_> = snapshot
+                .windows
+                .iter()
+                .filter(|w| w.minimized)
+                .cloned()
+                .collect();
+            let matching = select_rule(&self.rules, &minimized, active);
+            rule = matching.filter(|r| self.engine.active() == Some(*r));
+        }
         let complete = if self.restore_on_focus_loss {
             snapshot.foreground_complete
         } else {
@@ -220,6 +241,7 @@ mod tests {
         let w = |focused| Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: focused,
+            minimized: false,
         };
         let rule = Rule {
             executable: r"C:\app.exe".into(),
@@ -264,6 +286,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {
@@ -303,6 +326,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".to_owned()),
             foreground: true,
+            minimized: false,
         };
         let source = Source(VecDeque::from([
             Ok(vec![window]),
@@ -338,6 +362,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {
@@ -365,6 +390,7 @@ mod tests {
         let window = |path: &str| Window {
             executable: Executable::Path(path.into()),
             foreground: true,
+            minimized: false,
         };
         let a = Rule {
             executable: r"C:\a.exe".into(),
@@ -418,6 +444,7 @@ mod tests {
         let w = |path: &str| Window {
             executable: Executable::Path(path.into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {
@@ -458,6 +485,7 @@ mod tests {
             let window = Window {
                 executable: Executable::Path(r"C:\a.exe".into()),
                 foreground: true,
+                minimized: false,
             };
             let mut watcher = Watcher::new(
                 Display {
@@ -492,6 +520,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {
@@ -532,6 +561,130 @@ mod tests {
         assert_eq!(watcher.engine().backend().mode, original);
     }
     #[test]
+    fn minimize_option_preserves_baseline_and_visible_profiles_take_priority() {
+        for restore_minimized in [true, false] {
+            let a = Rule {
+                executable: r"C:\a.exe".into(),
+                display_id: "screen".into(),
+                mode: mode(1280),
+                enabled: true,
+            };
+            let b = Rule {
+                executable: r"C:\b.exe".into(),
+                display_id: "screen".into(),
+                mode: mode(1024),
+                enabled: true,
+            };
+            let window = |path: &str, minimized: bool| Window {
+                executable: Executable::Path(path.into()),
+                foreground: !minimized,
+                minimized,
+            };
+            let mut watcher = Watcher::new(
+                Display {
+                    mode: mode(1920),
+                    changes: 0,
+                },
+                Source(VecDeque::from([
+                    Ok(vec![window(r"C:\a.exe", false)]),
+                    Ok(vec![window(r"C:\a.exe", true)]),
+                    Ok(vec![window(r"C:\a.exe", false)]),
+                    Ok(vec![window(r"C:\a.exe", true), window(r"C:\b.exe", false)]),
+                    Ok(vec![]),
+                ])),
+                Duration::ZERO,
+            );
+            assert!(watcher.update_rules(true, vec![a, b]).is_ok());
+            watcher.set_restore_on_minimize(restore_minimized);
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert_eq!(watcher.engine().backend().mode, mode(1280));
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert_eq!(
+                watcher.engine().backend().mode,
+                if restore_minimized {
+                    mode(1920)
+                } else {
+                    mode(1280)
+                }
+            );
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert_eq!(watcher.engine().backend().mode, mode(1280));
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert_eq!(watcher.engine().backend().mode, mode(1024));
+            assert!(watcher.tick(Instant::now()).is_ok());
+            assert_eq!(watcher.engine().backend().mode, mode(1920));
+        }
+    }
+    #[test]
+    fn toggling_minimize_restoration_while_active_and_disabling_restores() {
+        let rule = Rule {
+            executable: r"C:\a.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        let window = |minimized: bool| Window {
+            executable: Executable::Path(r"C:\a.exe".into()),
+            foreground: !minimized,
+            minimized,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Source(VecDeque::from([
+                Ok(vec![window(false)]),
+                Ok(vec![window(true)]),
+                Ok(vec![window(true)]),
+                Ok(vec![window(false)]),
+                Ok(vec![window(true)]),
+            ])),
+            Duration::ZERO,
+        );
+        assert!(watcher.update_rules(true, vec![rule]).is_ok());
+        watcher.set_restore_on_minimize(false);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        watcher.set_restore_on_minimize(true);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
+        assert!(watcher.tick(Instant::now()).is_ok());
+        watcher.set_restore_on_minimize(false);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert!(watcher.update_rules(false, vec![]).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
+    }
+    #[test]
+    fn focus_loss_restore_takes_precedence_when_minimize_restore_disabled() {
+        let rule = Rule {
+            executable: r"C:\a.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        let w = |minimized: bool| Window {
+            executable: Executable::Path(r"C:\a.exe".into()),
+            foreground: !minimized,
+            minimized,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Source(VecDeque::from([Ok(vec![w(false)]), Ok(vec![w(true)])])),
+            Duration::ZERO,
+        );
+        assert!(watcher.update_rules(true, vec![rule]).is_ok());
+        watcher.set_restore_on_minimize(false);
+        watcher.set_restore_on_focus_loss(true);
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert!(watcher.tick(Instant::now()).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
+    }
+    #[test]
     fn incomplete_snapshot_restarts_restoration_debounce() {
         struct Snapshots(VecDeque<WindowSnapshot>);
         impl WindowSource for Snapshots {
@@ -543,6 +696,7 @@ mod tests {
         let tracked = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let known = || WindowSnapshot {
             windows: vec![],
@@ -603,6 +757,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {
@@ -630,6 +785,7 @@ mod tests {
         let window = Window {
             executable: Executable::Path(r"C:\app.exe".into()),
             foreground: true,
+            minimized: false,
         };
         let mut watcher = Watcher::new(
             Display {

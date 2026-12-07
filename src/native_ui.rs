@@ -51,6 +51,7 @@ const ID_STARTUP: u16 = 115;
 const ID_FOCUS_RESTORE: u16 = 116;
 const ID_OVERLAY_SECONDS: u16 = 117;
 const ID_INFO_KEY: u16 = 118;
+const ID_RESTORE_MINIMIZED: u16 = 119;
 const ID_SLOT_BASE: u16 = 120;
 const ID_KEY_BASE: u16 = 130;
 const ID_SLOT_PAGE: u16 = 140;
@@ -670,6 +671,7 @@ struct Ui {
     global: HWND,
     startup: HWND,
     focus_restore: HWND,
+    restore_minimized: HWND,
     startup_enabled: bool,
     close_tray: HWND,
     minimize_tray: HWND,
@@ -706,6 +708,7 @@ impl Ui {
             .update(
                 self.config.enabled,
                 self.config.restore_on_focus_loss,
+                self.config.restore_on_minimize,
                 self.config.rules.clone(),
             )
             .map_err(io::Error::other)?;
@@ -831,6 +834,7 @@ impl Ui {
             (self.global, self.config.enabled),
             (self.startup, self.startup_enabled),
             (self.focus_restore, self.config.restore_on_focus_loss),
+            (self.restore_minimized, self.config.restore_on_minimize),
             (self.close_tray, self.config.close_to_tray),
             (self.minimize_tray, self.config.minimize_to_tray),
         ] {
@@ -1013,6 +1017,10 @@ impl Ui {
             ID_ENABLE => self.config.enabled = send(self.global, BM_GETCHECK, 0, 0) == 1,
             ID_FOCUS_RESTORE => {
                 self.config.restore_on_focus_loss = send(self.focus_restore, BM_GETCHECK, 0, 0) == 1
+            }
+            ID_RESTORE_MINIMIZED => {
+                self.config.restore_on_minimize =
+                    send(self.restore_minimized, BM_GETCHECK, 0, 0) == 1;
             }
             ID_STARTUP => {
                 let wanted = send(self.startup, BM_GETCHECK, 0, 0) == 1;
@@ -1432,6 +1440,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
         (20, 620, 410, 27),
     )?;
+    let restore_minimized = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Возвращать режим при сворачивании приложения",
+        ID_RESTORE_MINIMIZED,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (440, 620, 420, 27),
+    )?;
     let startup_state = windows_autostart::enabled();
     let startup_enabled = startup_state.as_ref().copied().unwrap_or(false);
     let service = Service::start_windows(Duration::from_millis(350), Duration::from_millis(250))?;
@@ -1440,6 +1457,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         global,
         startup,
         focus_restore,
+        restore_minimized,
         startup_enabled,
         close_tray,
         minimize_tray,
@@ -1487,6 +1505,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .update(
                 ui.config.enabled,
                 ui.config.restore_on_focus_loss,
+                ui.config.restore_on_minimize,
                 ui.config.rules.clone(),
             )
             .map_err(io::Error::other)?,

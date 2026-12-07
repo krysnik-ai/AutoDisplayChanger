@@ -80,11 +80,12 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// One visible, non-minimized window. Name fallback is only supplied when the path was inaccessible.
+/// One visible window, including minimized windows. Name fallback is used when the path was inaccessible.
 #[derive(Clone, Debug)]
 pub struct Window {
     pub executable: Executable,
     pub foreground: bool,
+    pub minimized: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Executable {
@@ -496,11 +497,13 @@ mod tests {
         let name = [Window {
             executable: Executable::Name("game.exe".into()),
             foreground: true,
+            minimized: false,
         }];
         assert!(select_rule(&rules, &name, None).is_none());
         let path = [Window {
             executable: Executable::Path(r"c:/A/./GAME.exe".into()),
             foreground: true,
+            minimized: false,
         }];
         assert_eq!(select_rule(&rules, &path, None), Some(&a));
         assert_eq!(normalized_path(r"\\?\C:\A\..\B\game.exe"), r"c:\b\game.exe");
