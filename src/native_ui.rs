@@ -2,6 +2,7 @@
 use autodisplaychanger::config::{self, Config, Hotkey, ManualSlot, SLOT_COUNT};
 use autodisplaychanger::profiles::{normalized_path, Mode, Rule};
 use autodisplaychanger::service::{Event, Service};
+use autodisplaychanger::startup_policy;
 use autodisplaychanger::tray_behavior::{self, CloseAction, MinimizeAction};
 use autodisplaychanger::windows_autostart;
 use autodisplaychanger::windows_display::{active_displays, supported_modes, ActiveDisplay};
@@ -1494,9 +1495,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    // SAFETY: hwnd is valid; the window is shown only after all child controls were constructed.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+    let tray_available = ui.tray.as_ref().is_some_and(|tray| tray.active);
+    if !startup_policy::start_hidden(std::env::args_os().skip(1), tray_available) {
+        // SAFETY: hwnd is valid and its controls have been constructed.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
     }
     let mut msg = MSG::default();
     loop {

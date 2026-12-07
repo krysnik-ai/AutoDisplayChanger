@@ -1,4 +1,5 @@
 //! Per-user logon startup via HKCU Run. No elevation and no shell interpolation.
+use crate::startup_policy;
 use std::io;
 use windows::core::w;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -38,7 +39,7 @@ fn key(write: bool) -> io::Result<Key> {
     }
     Ok(Key(handle))
 }
-fn command() -> io::Result<String> {
+fn executable_path() -> io::Result<String> {
     let exe = std::env::current_exe()?;
     let path = exe
         .to_str()
@@ -46,7 +47,7 @@ fn command() -> io::Result<String> {
     if path.contains('"') {
         return Err(io::Error::other("Недопустимый путь программы"));
     }
-    Ok(format!("\"{path}\""))
+    Ok(path.to_owned())
 }
 fn read(key: &Key) -> io::Result<Option<String>> {
     let mut bytes = 0u32;
@@ -93,33 +94,48 @@ fn read(key: &Key) -> io::Result<Option<String>> {
     ))
 }
 pub fn enabled() -> io::Result<bool> {
-    let expected = command()?;
-    Ok(read(&key(false)?)?.is_some_and(|v| v.eq_ignore_ascii_case(&expected)))
+    let path = executable_path()?;
+    let existing = read(&key(false)?)?;
+    if let Some(value) = existing {
+        if startup_policy::is_owned(&value, &path) {
+            // Upgrade the old no-argument entry only for this exact executable.
+            if value.eq_ignore_ascii_case(&startup_policy::command(&path, false)) {
+                set_enabled(true)?;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let key = key(true)?;
-    let expected = command()?;
+    let path = executable_path()?;
+    let expected = startup_policy::command(&path, true);
     if let Some(existing) = read(&key)? {
-        if !existing.eq_ignore_ascii_case(&expected) {
-            return Err(io::Error::other("Запись AutoDisplayChanger указывает на другой путь. Проверьте её в реестре; автоматическая замена запрещена."));
+        if !startup_policy::is_owned(&existing, &path) {
+            return Err(io::Error::other("Запись AutoDisplayChanger указывает на другой путь или содержит неизвестные параметры. Проверьте её в реестре; автоматическая замена запрещена."));
         }
-        if enabled {
+        if !enabled {
+            // SAFETY: the key and value name are valid; ownership was checked above.
+            let status = unsafe { RegDeleteValueW(key.0, w!("AutoDisplayChanger")) };
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status.0 as i32));
+            }
             return Ok(());
         }
-        // SAFETY: the key and value name are valid; ownership was checked above.
-        let status = unsafe { RegDeleteValueW(key.0, w!("AutoDisplayChanger")) };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        if existing.eq_ignore_ascii_case(&expected) {
+            return Ok(());
         }
-    } else if enabled {
-        let utf16: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
-        let bytes: Vec<u8> = utf16.iter().flat_map(|v| v.to_le_bytes()).collect();
-        // SAFETY: data is NUL-terminated UTF-16 and the key is open for writing.
-        let status =
-            unsafe { RegSetValueExW(key.0, w!("AutoDisplayChanger"), 0, REG_SZ, Some(&bytes)) };
-        if status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status.0 as i32));
-        }
+    } else if !enabled {
+        return Ok(());
+    }
+    let utf16: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
+    let bytes: Vec<u8> = utf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // SAFETY: data is NUL-terminated UTF-16 and the key is open for writing.
+    let status =
+        unsafe { RegSetValueExW(key.0, w!("AutoDisplayChanger"), 0, REG_SZ, Some(&bytes)) };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.0 as i32));
     }
     Ok(())
 }

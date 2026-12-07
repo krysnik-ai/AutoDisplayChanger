@@ -12,6 +12,7 @@ pub mod watcher;
 
 pub mod service;
 
+pub mod startup_policy;
 pub mod tray_behavior;
 
 #[cfg(windows)]
