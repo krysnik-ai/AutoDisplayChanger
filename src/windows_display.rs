@@ -289,6 +289,16 @@ impl DisplayBackend for WindowsDisplayBackend {
         Ok(read_display(&paths[index], &modes)?.current_mode)
     }
     fn apply_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
+        self.apply_checked(id, mode, true)
+    }
+    fn restore_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
+        self.apply_checked(id, mode, false)
+    }
+}
+impl WindowsDisplayBackend {
+    // Previously observed modes can be absent from DXGI's current list. Still require Windows
+    // CCD validation and exact post-apply verification; do not broaden user-selected modes.
+    fn apply_checked(&mut self, id: &str, mode: &Mode, require_dxgi: bool) -> io::Result<()> {
         if !mode.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -298,7 +308,7 @@ impl DisplayBackend for WindowsDisplayBackend {
         if self.current_mode(id)?.equivalent(mode) {
             return Ok(());
         }
-        if !supported_modes(id)?.iter().any(|m| m.equivalent(mode)) {
+        if require_dxgi && !supported_modes(id)?.iter().any(|m| m.equivalent(mode)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Mode not currently reported by DXGI",

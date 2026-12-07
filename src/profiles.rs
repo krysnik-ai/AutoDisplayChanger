@@ -140,6 +140,10 @@ pub trait DisplayBackend {
     type Error: fmt::Display;
     fn current_mode(&mut self, display_id: &str) -> Result<Mode, Self::Error>;
     fn apply_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error>;
+    /// Restore a previously observed mode; backends may validate it differently from a new selection.
+    fn restore_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error> {
+        self.apply_mode(display_id, mode)
+    }
 }
 
 #[derive(Debug)]
@@ -241,7 +245,7 @@ impl<B: DisplayBackend> Engine<B> {
             let current = self.read(&display)?;
             if !current.equivalent(&original) {
                 self.backend
-                    .apply_mode(&display, &original)
+                    .restore_mode(&display, &original)
                     .map_err(TransitionError::Backend)?;
             }
             self.originals.remove(index);
@@ -413,6 +417,57 @@ mod tests {
         e.restore_all()?;
         assert_eq!(e.backend().modes["1"], old);
         Ok(())
+    }
+    #[test]
+    fn restoration_uses_saved_mode_path_and_retains_baseline_on_failure() {
+        struct Backend {
+            mode: Mode,
+            original: Mode,
+            fail_restore: bool,
+            restore_calls: usize,
+        }
+        impl DisplayBackend for Backend {
+            type Error = &'static str;
+            fn current_mode(&mut self, _: &str) -> Result<Mode, Self::Error> {
+                Ok(self.mode.clone())
+            }
+            fn apply_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+                if mode == &self.original {
+                    return Err("not in current mode list");
+                }
+                self.mode = mode.clone();
+                Ok(())
+            }
+            fn restore_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+                self.restore_calls += 1;
+                if self.fail_restore {
+                    return Err("validation failed");
+                }
+                self.mode = mode.clone();
+                Ok(())
+            }
+        }
+        let original = mode(1920, 1080, 59940, 1000);
+        let target = mode(1280, 720, 60, 1);
+        let rule = rule(r"C:\game.exe", "1", target);
+        let mut engine = Engine::new(
+            Backend {
+                mode: original.clone(),
+                original: original.clone(),
+                fail_restore: false,
+                restore_calls: 0,
+            },
+            Duration::ZERO,
+        );
+        assert!(engine.observe(Some(&rule), Instant::now()).is_ok());
+        engine.backend_mut().fail_restore = true;
+        assert!(engine.restore_all().is_err());
+        assert_eq!(engine.pending_restores(), 1);
+        engine.backend_mut().fail_restore = false;
+        assert!(engine.restore_all().is_ok());
+        assert_eq!(engine.pending_restores(), 0);
+        assert_eq!(engine.backend().mode, original);
+        assert_eq!(engine.backend().restore_calls, 2);
     }
     #[test]
     fn no_flicker_and_temporary_window_debounce() -> Result<(), TransitionError<&'static str>> {
