@@ -1210,68 +1210,31 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(window_title.as_ptr()));
     }
-    let _ = control(
-        hwnd,
-        instance,
-        w!("STATIC"),
-        "Автоматические профили приложений",
-        0,
-        WINDOW_STYLE(0),
-        (20, 12, 700, 22),
-    )?;
-    let global = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Включить автопереключение",
-        ID_ENABLE,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (20, 38, 310, 25),
-    )?;
-    let _ = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Сведения о дисплеях",
-        ID_INFO,
-        WS_TABSTOP,
-        (600, 36, 150, 27),
-    )?;
-    let overlay_seconds = control(
-        hwnd,
-        instance,
-        w!("EDIT"),
-        "5",
-        ID_OVERLAY_SECONDS,
-        WINDOW_STYLE(ES_NUMBER as u32) | WS_BORDER | WS_TABSTOP,
-        (755, 36, 50, 27),
-    )?;
-    let _ = control(
-        hwnd,
-        instance,
-        w!("STATIC"),
-        "сек.",
-        0,
-        WINDOW_STYLE(0),
-        (812, 40, 40, 22),
-    )?;
-    let startup = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Автозапуск",
-        ID_STARTUP,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (340, 36, 215, 27),
-    )?;
-    let _ = control(
+    // Group boxes are created first so sibling controls remain above the frames in z-order.
+    for (title, rect) in [
+        ("Дисплей и режим", (12, 12, 542, 124)),
+        ("Профили приложений", (12, 145, 542, 312)),
+        ("Настройки", (565, 12, 304, 445)),
+        ("Ручные слоты и сочетания", (12, 466, 857, 188)),
+    ] {
+        control(
+            hwnd,
+            instance,
+            w!("BUTTON"),
+            title,
+            0,
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            rect,
+        )?;
+    }
+    control(
         hwnd,
         instance,
         w!("STATIC"),
         "Дисплей",
         0,
         WINDOW_STYLE(0),
-        (20, 75, 80, 20),
+        (28, 43, 73, 20),
     )?;
     let displays = control(
         hwnd,
@@ -1280,25 +1243,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "",
         ID_DISPLAYS,
         WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-        (105, 72, 600, 200),
+        (103, 39, 307, 200),
     )?;
-    let _ = control(
+    control(
         hwnd,
         instance,
         w!("BUTTON"),
         "Обновить",
         ID_REFRESH,
         WS_TABSTOP,
-        (715, 71, 135, 27),
+        (420, 38, 116, 27),
     )?;
-    let _ = control(
+    control(
         hwnd,
         instance,
         w!("STATIC"),
         "Режим",
         0,
         WINDOW_STYLE(0),
-        (20, 113, 80, 20),
+        (28, 82, 73, 20),
     )?;
     let modes = control(
         hwnd,
@@ -1307,16 +1270,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "",
         ID_MODES,
         WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-        (105, 110, 450, 300),
+        (103, 78, 252, 300),
     )?;
-    let _ = control(
+    control(
         hwnd,
         instance,
         w!("BUTTON"),
-        "Применить вручную",
+        "Применить",
         ID_APPLY,
         WS_TABSTOP,
-        (575, 108, 200, 27),
+        (365, 77, 171, 27),
+    )?;
+
+    let global = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Включить автопереключение",
+        ID_ENABLE,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (28, 169, 500, 25),
     )?;
     let list = control(
         hwnd,
@@ -1329,34 +1302,174 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             | WS_VSCROLL
             | WS_HSCROLL
             | WS_TABSTOP,
-        (20, 150, 830, 230),
+        (28, 200, 508, 182),
     )?;
     let buttons = [
         ("Добавить EXE…", ID_ADD),
-        ("Изменить режим", ID_EDIT),
+        ("Изменить", ID_EDIT),
         ("Вкл./выкл.", ID_TOGGLE),
         ("Удалить", ID_DELETE),
-        ("О программе", ID_ABOUT),
     ];
     for (i, (text, id)) in buttons.iter().enumerate() {
-        let _ = control(
+        control(
             hwnd,
             instance,
             w!("BUTTON"),
             text,
             *id,
             WS_TABSTOP,
-            (20 + 168 * i as i32, 395, 158, 32),
+            (28 + 128 * i as i32, 394, 124, 30),
         )?;
     }
-    let _ = control(
+    control(
         hwnd,
         instance,
         w!("STATIC"),
-        "Слоты: нажмите слот для сохранения. Для сочетания нажмите кнопку ниже; Esc — отмена, Backspace — удалить.",
+        "Выберите дисплей и режим для нового профиля.",
         0,
         WINDOW_STYLE(0),
-        (20, 438, 830, 25),
+        (28, 430, 500, 20),
+    )?;
+
+    let startup = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Запускать вместе с Windows",
+        ID_STARTUP,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (582, 40, 270, 25),
+    )?;
+    let close_tray = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Закрывать окно в трей",
+        ID_CLOSE_TRAY,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (582, 72, 270, 25),
+    )?;
+    let minimize_tray = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Сворачивать окно в трей",
+        ID_MINIMIZE_TRAY,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (582, 104, 270, 25),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Возвращать исходный режим:",
+        0,
+        WINDOW_STYLE(0),
+        (582, 144, 270, 20),
+    )?;
+    let focus_restore = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "При потере фокуса",
+        ID_FOCUS_RESTORE,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (582, 169, 270, 25),
+    )?;
+    let restore_minimized = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "При сворачивании приложения",
+        ID_RESTORE_MINIMIZED,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        (582, 201, 270, 25),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Сведения о дисплеях",
+        0,
+        WINDOW_STYLE(0),
+        (582, 245, 270, 20),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Длительность, сек. (1–20)",
+        0,
+        WINDOW_STYLE(0),
+        (582, 275, 195, 22),
+    )?;
+    let overlay_seconds = control(
+        hwnd,
+        instance,
+        w!("EDIT"),
+        "5",
+        ID_OVERLAY_SECONDS,
+        WINDOW_STYLE(ES_NUMBER as u32) | WS_BORDER | WS_TABSTOP,
+        (790, 271, 58, 27),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Показать сведения",
+        ID_INFO,
+        WS_TABSTOP,
+        (582, 311, 266, 28),
+    )?;
+    let info_key_button = control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "Сведения: Ctrl+Alt+I",
+        ID_INFO_KEY,
+        WS_TABSTOP,
+        (582, 347, 266, 28),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Сочетание: нажмите кнопку, затем клавиши.\nEsc — отмена, Backspace — удалить.",
+        0,
+        WINDOW_STYLE(0),
+        (582, 382, 266, 38),
+    )?;
+    control(
+        hwnd,
+        instance,
+        w!("BUTTON"),
+        "О программе",
+        ID_ABOUT,
+        WS_TABSTOP,
+        (582, 420, 266, 27),
+    )?;
+
+    let slot_page_control = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_SLOT_PAGE,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (28, 493, 200, 140),
+    )?;
+    for label in ["Слоты 1–4", "Слоты 5–8", "Слоты 9–12"] {
+        add_text(slot_page_control, CB_ADDSTRING, label)?;
+    }
+    send(slot_page_control, CB_SETCURSEL, 0, 0);
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Выберите дисплей и режим выше, затем нажмите слот для сохранения.",
+        0,
+        WINDOW_STYLE(0),
+        (240, 497, 600, 22),
     )?;
     let mut slot_buttons = [HWND::default(); PAGE_SIZE];
     for (i, button) in slot_buttons.iter_mut().enumerate() {
@@ -1367,7 +1480,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "",
             ID_SLOT_BASE + i as u16,
             WS_TABSTOP,
-            (20 + 208 * i as i32, 470, 198, 32),
+            (28 + 204 * i as i32, 529, 196, 32),
         )?;
     }
     let mut key_choices = [HWND::default(); PAGE_SIZE];
@@ -1379,75 +1492,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "Назначить сочетание",
             ID_KEY_BASE + i as u16,
             WS_TABSTOP,
-            (20 + 208 * i as i32, 510, 198, 30),
+            (28 + 204 * i as i32, 567, 196, 30),
         )?;
     }
-    let slot_page_control = control(
-        hwnd,
-        instance,
-        w!("COMBOBOX"),
-        "",
-        ID_SLOT_PAGE,
-        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-        (20, 550, 200, 140),
-    )?;
-    for label in ["Слоты 1–4", "Слоты 5–8", "Слоты 9–12"] {
-        add_text(slot_page_control, CB_ADDSTRING, label)?;
-    }
-    send(slot_page_control, CB_SETCURSEL, 0, 0);
-    let close_tray = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Закрывать в трей",
-        ID_CLOSE_TRAY,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (250, 550, 210, 25),
-    )?;
-    let minimize_tray = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Сворачивать в трей",
-        ID_MINIMIZE_TRAY,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (490, 550, 240, 25),
-    )?;
-    let info_key_button = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Сведения: Ctrl+Alt+I",
-        ID_INFO_KEY,
-        WS_TABSTOP,
-        (20, 585, 300, 27),
-    )?;
-    let _ = control(
+    control(
         hwnd,
         instance,
         w!("STATIC"),
-        "Назначить: нажмите кнопку и сочетание; Esc — отмена, Backspace — удалить",
+        "Сочетание: нажмите кнопку под слотом, затем клавиши; Esc — отмена, Backspace — удалить.",
         0,
         WINDOW_STYLE(0),
-        (330, 590, 520, 22),
-    )?;
-    let focus_restore = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Возвращать режим при потере фокуса",
-        ID_FOCUS_RESTORE,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (20, 620, 410, 27),
-    )?;
-    let restore_minimized = control(
-        hwnd,
-        instance,
-        w!("BUTTON"),
-        "Возвращать режим при сворачивании приложения",
-        ID_RESTORE_MINIMIZED,
-        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        (440, 620, 420, 27),
+        (28, 611, 816, 22),
     )?;
     let startup_state = windows_autostart::enabled();
     let startup_enabled = startup_state.as_ref().copied().unwrap_or(false);
