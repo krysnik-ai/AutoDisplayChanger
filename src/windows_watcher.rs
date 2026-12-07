@@ -109,7 +109,14 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
             inventory.foreground_incomplete = true;
         }
     }
-    if !visible || minimized || pid == 0 || pid == inventory.self_pid {
+    if !visible || minimized {
+        return BOOL(1);
+    }
+    if pid == 0 {
+        inventory.incomplete = true;
+        return BOOL(1);
+    }
+    if pid == inventory.self_pid {
         return BOOL(1);
     }
     let executable = match image_path(pid) {

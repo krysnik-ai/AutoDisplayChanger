@@ -23,7 +23,6 @@ pub enum WatchError<D, W> {
     Display(TransitionError<D>),
     Windows(W),
     InvalidRules(&'static str),
-    IncompleteWindows,
 }
 impl<D: fmt::Display, W: fmt::Display> fmt::Display for WatchError<D, W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,10 +30,6 @@ impl<D: fmt::Display, W: fmt::Display> fmt::Display for WatchError<D, W> {
             Self::Display(e) => write!(f, "{e}"),
             Self::Windows(e) => write!(f, "window enumeration failed: {e}"),
             Self::InvalidRules(e) => write!(f, "invalid profiles: {e}"),
-            Self::IncompleteWindows => write!(
-                f,
-                "Не удалось определить процессы некоторых окон; исходный режим сохранён"
-            ),
         }
     }
 }
@@ -84,7 +79,14 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             self.manual_override = None;
             return Ok(());
         }
-        let snapshot = self.windows.windows().map_err(WatchError::Windows)?;
+        let snapshot = match self.windows.windows() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // An unknown interval must not count towards the stability debounce.
+                self.engine.cancel_pending();
+                return Err(WatchError::Windows(error));
+            }
+        };
         let active = self.engine.active().map(|r| r.executable.as_str());
         let focused: Vec<_> = snapshot
             .windows
@@ -104,8 +106,10 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             snapshot.complete
         };
         if rule.is_none() && !complete {
-            // An unknown visible process could be tracked; never treat this as all windows closed.
-            return Err(WatchError::IncompleteWindows);
+            // Transient unknown processes are common. Keep the current mode and baseline,
+            // restart debounce, and wait for a conclusive snapshot instead of a modal error.
+            self.engine.cancel_pending();
+            return Ok(());
         }
         if rule.is_some() && rule == self.manual_override.as_ref() {
             // Keep the manual choice while the same profile remains selected, but forget
@@ -289,7 +293,7 @@ mod tests {
         assert!(watcher.update_rules(true, vec![rule]).is_ok());
         watcher.set_restore_on_focus_loss(true);
         assert!(watcher.tick(Instant::now()).is_ok());
-        assert!(watcher.tick(Instant::now()).is_err());
+        assert!(watcher.tick(Instant::now()).is_ok());
         assert_eq!(watcher.engine().backend().mode, mode(1280));
     }
     #[test]
@@ -522,10 +526,77 @@ mod tests {
         assert!(watcher.update_rules(true, vec![rule]).is_ok());
         assert!(watcher.tick(Instant::now()).is_ok());
         assert_eq!(watcher.engine().backend().mode, desired);
-        assert!(watcher.tick(Instant::now()).is_err());
+        assert!(watcher.tick(Instant::now()).is_ok());
         assert_eq!(watcher.engine().backend().mode, desired);
         assert!(watcher.tick(Instant::now()).is_ok());
         assert_eq!(watcher.engine().backend().mode, original);
+    }
+    #[test]
+    fn incomplete_snapshot_restarts_restoration_debounce() {
+        struct Snapshots(VecDeque<WindowSnapshot>);
+        impl WindowSource for Snapshots {
+            type Error = &'static str;
+            fn windows(&mut self) -> Result<WindowSnapshot, Self::Error> {
+                self.0.pop_front().ok_or("missing snapshot")
+            }
+        }
+        let tracked = Window {
+            executable: Executable::Path(r"C:\app.exe".into()),
+            foreground: true,
+        };
+        let known = || WindowSnapshot {
+            windows: vec![],
+            complete: true,
+            foreground_complete: true,
+        };
+        let unknown = WindowSnapshot {
+            windows: vec![],
+            complete: false,
+            foreground_complete: false,
+        };
+        let mut watcher = Watcher::new(
+            Display {
+                mode: mode(1920),
+                changes: 0,
+            },
+            Snapshots(VecDeque::from([
+                WindowSnapshot {
+                    windows: vec![tracked.clone()],
+                    complete: true,
+                    foreground_complete: true,
+                },
+                WindowSnapshot {
+                    windows: vec![tracked],
+                    complete: true,
+                    foreground_complete: true,
+                },
+                known(),
+                unknown,
+                known(),
+                known(),
+            ])),
+            Duration::from_secs(1),
+        );
+        let rule = Rule {
+            executable: r"C:\app.exe".into(),
+            display_id: "screen".into(),
+            mode: mode(1280),
+            enabled: true,
+        };
+        watcher
+            .update_rules(true, vec![rule])
+            .unwrap_or_else(|e| panic!("{e}"));
+        watcher.set_restore_on_focus_loss(true);
+        let t = Instant::now();
+        assert!(watcher.tick(t).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(1)).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        assert!(watcher.tick(t + Duration::from_secs(2)).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(3)).is_ok());
+        assert!(watcher.tick(t + Duration::from_secs(4)).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1280));
+        assert!(watcher.tick(t + Duration::from_secs(5)).is_ok());
+        assert_eq!(watcher.engine().backend().mode, mode(1920));
     }
     #[test]
     fn removing_last_enabled_rule_restores_without_window_enumeration() {
