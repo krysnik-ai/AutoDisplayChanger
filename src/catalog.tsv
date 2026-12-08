@@ -1,0 +1,87 @@
+Дисплей и режим	Display and mode	显示器和模式	Schermo e modalità	Écran et mode
+Профили приложений	Application profiles	应用程序配置	Profili applicazioni	Profils des applications
+Настройки	Settings	设置	Impostazioni	Paramètres
+Ручные слоты и сочетания	Manual slots and shortcuts	手动槽位和快捷键	Slot e scorciatoie manuali	Emplacements et raccourcis
+Дисплей	Display	显示器	Schermo	Écran
+Обновить	Refresh	刷新	Aggiorna	Actualiser
+Режим	Mode	模式	Modalità	Mode
+Применить	Apply	应用	Applica	Appliquer
+Включить автопереключение	Enable automatic switching	启用自动切换	Attiva cambio automatico	Activer le changement automatique
+Добавить EXE…	Add EXE…	添加 EXE…	Aggiungi EXE…	Ajouter EXE…
+Изменить	Edit	编辑	Modifica	Modifier
+Вкл./выкл.	Enable/disable	启用/禁用	Attiva/disattiva	Activer/désactiver
+Удалить	Delete	删除	Elimina	Supprimer
+Выберите дисплей и режим для нового профиля.	Choose a display and mode for the new profile.	为新配置选择显示器和模式。	Scegli schermo e modalità per il nuovo profilo.	Choisissez un écran et un mode pour le nouveau profil.
+Запускать вместе с Windows	Start with Windows	随 Windows 启动	Avvia con Windows	Démarrer avec Windows
+Закрывать окно в трей	Close to tray	关闭时最小化到托盘	Chiudi nell’area di notifica	Fermer dans la zone de notification
+Сворачивать окно в трей	Minimize to tray	最小化到托盘	Riduci nell’area di notifica	Réduire dans la zone de notification
+Возвращать исходный режим:	Restore original mode:	恢复原始模式：	Ripristina modalità iniziale:	Restaurer le mode initial :
+При потере фокуса	On focus loss	失去焦点时	Alla perdita del focus	À la perte du focus
+При сворачивании приложения	When app is minimized	应用最小化时	Quando l’app è ridotta	Quand l’application est réduite
+Сведения о дисплеях	Display information	显示器信息	Informazioni schermo	Informations sur les écrans
+Длительность, сек. (1–20)	Duration, seconds (1–20)	持续时间，秒（1–20）	Durata, secondi (1–20)	Durée, secondes (1–20)
+Показать сведения	Show information	显示信息	Mostra informazioni	Afficher les informations
+Сведения: Ctrl+Alt+I	Info: Ctrl+Alt+I	信息：Ctrl+Alt+I	Info: Ctrl+Alt+I	Infos : Ctrl+Alt+I
+Сочетание: нажмите кнопку, затем клавиши.\nEsc — отмена, Backspace — удалить.	Shortcut: click button, then press keys.\nEsc cancels, Backspace clears.	快捷键：点击按钮，然后按键。\nEsc 取消，Backspace 清除。	Scorciatoia: premi il pulsante, poi i tasti.\nEsc annulla, Backspace cancella.	Raccourci : cliquez puis appuyez sur les touches.\nÉchap annule, Retour arrière efface.
+О программе	About	关于	Informazioni	À propos
+Слоты 1–4	Slots 1–4	槽位 1–4	Slot 1–4	Emplacements 1–4
+Слоты 5–8	Slots 5–8	槽位 5–8	Slot 5–8	Emplacements 5–8
+Слоты 9–12	Slots 9–12	槽位 9–12	Slot 9–12	Emplacements 9–12
+Выберите дисплей и режим выше, затем нажмите слот для сохранения.	Select a display and mode above, then click a slot to save.	在上方选择显示器和模式，然后点击槽位保存。	Scegli schermo e modalità, poi premi uno slot per salvare.	Choisissez un écran et un mode, puis cliquez sur un emplacement.
+Назначить сочетание	Set shortcut	设置快捷键	Imposta scorciatoia	Définir le raccourci
+Сочетание: нажмите кнопку под слотом, затем клавиши; Esc — отмена, Backspace — удалить.	Shortcut: click below a slot, then press keys; Esc cancels, Backspace clears.	快捷键：点击槽位下方按钮并按键；Esc 取消，Backspace 清除。	Scorciatoia: premi sotto lo slot, poi i tasti; Esc annulla, Backspace cancella.	Raccourci : cliquez sous l’emplacement puis appuyez sur les touches ; Échap annule.
+Состояние: готово	Status: ready	状态：就绪	Stato: pronto	État : prêt
+Язык	Language	语言	Lingua	Langue
+Перезапустите программу для применения языка.	Restart the application to apply the language.	请重启应用以应用语言。	Riavvia l’applicazione per applicare la lingua.	Redémarrez l’application pour appliquer la langue.
+Открыть AutoDisplayChanger	Open AutoDisplayChanger	打开 AutoDisplayChanger	Apri AutoDisplayChanger	Ouvrir AutoDisplayChanger
+Отключить автопрофили и восстановить режим	Disable profiles and restore mode	关闭配置并恢复模式	Disattiva profili e ripristina	Désactiver les profils et restaurer
+Включить автопрофили	Enable profiles	启用配置	Attiva profili	Activer les profils
+Показать сведения о дисплеях	Show display information	显示显示器信息	Mostra informazioni schermo	Afficher les informations des écrans
+Выход и восстановление режима	Exit and restore mode	退出并恢复模式	Esci e ripristina modalità	Quitter et restaurer le mode
+Монитор	Monitor	显示器	Monitor	Moniteur
+Разрешение	Resolution	分辨率	Risoluzione	Résolution
+Частота	Refresh rate	刷新率	Frequenza	Fréquence
+Сведения	Info	信息	Info	Infos
+пусто	empty	空	vuoto	vide
+Нажмите клавиши…	Press keys…	请按键…	Premi i tasti…	Appuyez sur les touches…
+Ошибка	Error	错误	Errore	Erreur
+Дисплей недоступен	Display unavailable	显示器不可用	Schermo non disponibile	Écran indisponible
+Режим недоступен	Mode unavailable	模式不可用	Modalità non disponibile	Mode indisponible
+Выберите дисплей и поддерживаемый режим	Select a display and a supported mode	请选择显示器和支持的模式	Seleziona uno schermo e una modalità supportata	Sélectionnez un écran et un mode pris en charge
+Не удалось получить выделение	Could not get the selection	无法获取选中项	Impossibile ottenere la selezione	Impossible de récupérer la sélection
+Слот пуст	Slot is empty	槽位为空	Lo slot è vuoto	L’emplacement est vide
+Введите время от 1 до 20 секунд.	Enter a duration from 1 to 20 seconds.	请输入 1 到 20 秒。	Inserisci una durata da 1 a 20 secondi.	Saisissez une durée de 1 à 20 secondes.
+Недопустимая страница слотов	Invalid slot page	槽位页面无效	Pagina degli slot non valida	Page des emplacements invalide
+Выберите одну запись	Select one entry	请选择一个条目	Seleziona una voce	Sélectionnez une entrée
+Удалить выбранные правила?	Delete selected rules?	删除选中的规则？	Eliminare le regole selezionate?	Supprimer les règles sélectionnées ?
+Да — заменить слот выбранным дисплеем и режимом. Нет — очистить слот. Отмена — ничего не менять.	Yes: replace slot with selected display and mode. No: clear slot. Cancel: keep unchanged.	是：使用选定的显示器和模式替换槽位。否：清除槽位。取消：不更改。	Sì: sostituisci lo slot con schermo e modalità selezionati. No: svuota. Annulla: lascia invariato.	Oui : remplacer par l’écran et le mode choisis. Non : effacer. Annuler : conserver.
+Сервис остановился	The service stopped	服务已停止	Il servizio si è arrestato	Le service s’est arrêté
+Нет активных дисплеев	No active displays	没有活动显示器	Nessuno schermo attivo	Aucun écran actif
+Недопустимое время оверлея	Invalid overlay duration	显示时长无效	Durata overlay non valida	Durée de l’overlay invalide
+Не удалось создать значок в системном трее	Could not create the tray icon	无法创建系统托盘图标	Impossibile creare l’icona nell’area di notifica	Impossible de créer l’icône de notification
+Пустой результат диалога	Empty dialog result	对话框结果为空	Risultato finestra vuoto	Résultat de la boîte de dialogue vide
+Недостаточно памяти для элемента интерфейса	Not enough memory for a control	界面控件内存不足	Memoria insufficiente per il controllo	Mémoire insuffisante pour le contrôle
+Не удалось зарегистрировать сочетание сведений о дисплеях: возможно, оно занято. Кнопка и меню остаются доступны.	Could not register the display-info shortcut; it may be in use. The button and menu remain available.	无法注册显示器信息快捷键；该快捷键可能已被占用。按钮和菜单仍可用。	Impossibile registrare la scorciatoia informazioni; potrebbe essere occupata. Pulsante e menu restano disponibili.	Impossible d’enregistrer le raccourci des écrans ; il est peut-être utilisé. Le bouton et le menu restent disponibles.
+Удерживайте Ctrl, Alt, Shift или Win и нажмите клавишу. F12 зарезервирована. Esc — отмена, Backspace — очистка.	Hold Ctrl, Alt, Shift or Win and press a key. F12 is reserved. Esc cancels; Backspace clears.	按住 Ctrl、Alt、Shift 或 Win 并按键。F12 已保留。Esc 取消，Backspace 清除。	Tieni premuto Ctrl, Alt, Shift o Win e premi un tasto. F12 è riservato. Esc annulla, Backspace cancella.	Maintenez Ctrl, Alt, Shift ou Win et appuyez sur une touche. F12 est réservé. Échap annule, Retour arrière efface.
+Не удалось восстановить исходный режим	Could not restore the original display mode	无法恢复原始显示模式	Impossibile ripristinare la modalità originale	Impossible de restaurer le mode d’origine
+Выйти всё равно? Повторите попытку, выбрав Нет.	Exit anyway? Choose No to retry.	仍要退出吗？选择“否”以重试。	Uscire comunque? Scegli No per riprovare.	Quitter quand même ? Choisissez Non pour réessayer.
+Пропущено дубликатов	Duplicates skipped	跳过的重复项	Duplicati ignorati	Doublons ignorés
+Не удалось прочитать автозапуск	Could not read startup settings	无法读取启动设置	Impossibile leggere le impostazioni di avvio	Impossible de lire les paramètres de démarrage
+Будет выполнена повторная попытка.	Will retry.	将重试。	Verrà riprovato.	Une nouvelle tentative sera effectuée.
+Путь программы не является Unicode	The executable path is not Unicode	程序路径不是 Unicode	Il percorso non è Unicode	Le chemin du programme n’est pas Unicode
+Недопустимый путь программы	Invalid executable path	程序路径无效	Percorso del programma non valido	Chemin du programme invalide
+Некорректная запись автозапуска	Invalid startup entry	启动项无效	Voce di avvio non valida	Entrée de démarrage invalide
+Запись AutoDisplayChanger указывает на другой путь или содержит неизвестные параметры. Проверьте её в реестре; автоматическая замена запрещена.	The AutoDisplayChanger startup entry points elsewhere or has unknown arguments. Check the registry; it will not be replaced automatically.	AutoDisplayChanger 启动项指向其他路径或包含未知参数。请检查注册表；不会自动替换。	La voce di avvio AutoDisplayChanger indica un altro percorso o argomenti sconosciuti. Controlla il registro; non sarà sostituita automaticamente.	L’entrée de démarrage AutoDisplayChanger pointe ailleurs ou contient des paramètres inconnus. Vérifiez le registre ; elle ne sera pas remplacée automatiquement.
+ABOUT	AutoDisplayChanger is an unofficial modified version of Display Hot Keys; it is not the original software. The modifiers are not the original authors.\n\nModified by krysnik-ai on 4 December 2026. Code created using an LLM. Original developer: Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL version 3 and additional terms; see LICENSE.txt and ADDITIONAL_TERMS.txt. No warranty.	AutoDisplayChanger 是 Display Hot Keys 的非官方修改版本，并非原版软件；修改者不是原作者。\n\n由 krysnik-ai 于 2026 年 12 月 4 日修改，代码使用 LLM 创建。原开发者：Jonathan R. Miller。\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\n遵循 GPL 第 3 版和附加条款；参见 LICENSE.txt 和 ADDITIONAL_TERMS.txt。不提供担保。	AutoDisplayChanger è una versione modificata non ufficiale di Display Hot Keys, non il software originale. I modificatori non sono gli autori originali.\n\nModificato da krysnik-ai il 4 dicembre 2026. Codice creato con un LLM. Sviluppatore originale: Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL versione 3 e termini aggiuntivi; vedere LICENSE.txt e ADDITIONAL_TERMS.txt. Nessuna garanzia.	AutoDisplayChanger est une version modifiée non officielle de Display Hot Keys, et non le logiciel original. Les auteurs des modifications ne sont pas les auteurs originaux.\n\nModifié par krysnik-ai le 4 décembre 2026. Code créé avec un LLM. Développeur original : Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nGPL version 3 et conditions supplémentaires ; voir LICENSE.txt et ADDITIONAL_TERMS.txt. Sans garantie.
+Автоматически (язык системы)	System default	跟随系统	Predefinita di sistema	Langue du système
+Диалог выбора файлов	File selection dialog	文件选择对话框	Finestra selezione file	Boîte de sélection de fichiers
+Не удалось зарегистрировать сочетания для слотов	Could not register shortcuts for slots	无法注册以下槽位的快捷键	Impossibile registrare le scorciatoie degli slot	Impossible d’enregistrer les raccourcis des emplacements
+они могут быть заняты другой программой	they may be in use by another application	可能已被其他应用占用	potrebbero essere occupate da un’altra applicazione	ils sont peut-être utilisés par une autre application
+Недопустимый дисплей или режим	Invalid display or mode	显示器或模式无效	Schermo o modalità non validi	Écran ou mode invalide
+Не удалось применить режим	Could not apply the mode	无法应用模式	Impossibile applicare la modalità	Impossible d’appliquer le mode
+выполнена попытка восстановления	restoration was attempted	已尝试恢复	è stato tentato il ripristino	une restauration a été tentée
+восстановление тоже не удалось	restoration also failed	恢复也失败了	anche il ripristino non è riuscito	la restauration a également échoué
+Ошибка изменения режима дисплея	Display operation failed	显示操作失败	Operazione sullo schermo non riuscita	Échec de l’opération d’affichage
+Режим не найден в списке DXGI	Mode not currently reported by DXGI	DXGI 当前未列出该模式	Modalità non presente nell’elenco DXGI	Mode non présent dans la liste DXGI
+Дисплей больше не подключён	Display is no longer connected	显示器已断开连接	Lo schermo non è più collegato	L’écran n’est plus connecté
+Не удалось проверить окна	Window enumeration failed	无法枚举窗口	Enumerazione finestre non riuscita	Échec de l’énumération des fenêtres

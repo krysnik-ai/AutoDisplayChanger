@@ -1,5 +1,6 @@
 //! Platform-independent core of the unofficial AutoDisplayChanger application.
 pub mod config;
+pub mod localization;
 pub mod profiles;
 
 #[cfg(windows)]

@@ -1,0 +1,684 @@
+diff --git a/AutoDisplayChanger-0.1.3.patch b/AutoDisplayChanger-0.1.3.patch
+deleted file mode 100644
+index c85947b..0000000
+--- a/AutoDisplayChanger-0.1.3.patch
++++ /dev/null
+@@ -1,260 +0,0 @@
+-diff --git a/Cargo.lock b/Cargo.lock
+-index 19c3c0b..2e983f7 100644
+---- a/Cargo.lock
+-+++ b/Cargo.lock
+-@@ -4,7 +4,7 @@ version = 4
+- 
+- [[package]]
+- name = "autodisplaychanger"
+--version = "0.1.2"
+-+version = "0.1.3"
+- dependencies = [
+-  "directories",
+-  "serde",
+-diff --git a/Cargo.toml b/Cargo.toml
+-index 72054be..752d644 100644
+---- a/Cargo.toml
+-+++ b/Cargo.toml
+-@@ -1,6 +1,6 @@
+- [package]
+- name = "autodisplaychanger"
+--version = "0.1.2"
+-+version = "0.1.3"
+- edition = "2021"
+- description = "AutoDisplayChanger, an experimental Windows display profile utility"
+- license = "GPL-3.0-only"
+-diff --git a/README.md b/README.md
+-index 3592b05..74e2d33 100644
+---- a/README.md
+-+++ b/README.md
+-@@ -4,7 +4,7 @@
+- 
+- ![Иконка AutoDisplayChanger](assets/icon-source.png)
+- 
+--> **Версия 0.1.2.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
+-+> **Версия 0.1.3.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
+- 
+- AutoDisplayChanger — самостоятельная нативная Windows-программа для выбора разрешения и частоты монитора и автоматического переключения профилей для приложений. Rust-код текущей версии полностью написан с использованием большой языковой модели (LLM); иконка создана с помощью генеративного ИИ. Результаты требуют проверки человеком, особенно работа с дисплеями и системными правами.
+- 
+-@@ -30,7 +30,7 @@ AutoDisplayChanger — самостоятельная нативная Windows-
+- - координатор опроса и автомата: ошибка получения окон не считается закрытием программ, глобальное отключение инициирует восстановление;
+- - фоновый сервис с очередью команд и связкой настоящих Windows-адаптеров; при ошибке восстановления удерживает исходный режим для повторной попытки;
+- - схема JSON для профилей, проверка параметров и дубликатов, атомарное сохранение; повреждённый файл не затирается при чтении;
+--- автозапуск текущего пользователя через запись HKCU Run, управляемый флажком;
+-+- автозапуск текущего пользователя через HKCU Run, управляемый флажком: при входе приложение запускается в трей, а при обычном запуске показывает окно;
+- - информационный оверлей текущих режимов на 1–20 секунд; вызывается кнопкой, из трея или настраиваемой горячей клавишей;
+- - значок в системном трее: закрытие окна скрывает его, настройки позволяют отдельно выбрать сворачивание и закрытие в трей; меню значка позволяет открыть окно, включить или отключить автопрофили и завершить работу с восстановлением режима; при ошибке добавления значка закрытие завершает программу;
+- - двенадцать общих сохраняемых слотов разрешения и частоты с настраиваемыми глобальными сочетаниями (по умолчанию Ctrl+Alt+1…4) (только когда приложение работает); занятые сочетания показывают ошибку; слот можно заменить или очистить;
+-@@ -74,7 +74,9 @@ cargo build --release
+- 
+- Переключатель под слотами выбирает страницу 1–4, 5–8 или 9–12. Это 12 общих слотов, а не 12 слотов для каждого дисплея. Выберите дисплей и режим, нажмите пустой слот для сохранения. Нажатие заполненного слота предлагает заменить или очистить его. Под каждым слотом нажмите кнопку сочетания, затем удерживайте Ctrl, Alt, Shift и/или Win и нажмите нужную клавишу. Esc отменяет ввод, Backspace без модификаторов удаляет назначение. Сочетания Win могут перехватываться системой; F12 зарезервирована, а сочетание сведений о дисплеях нельзя одновременно назначить слоту. При потере фокуса ввод отменяется. По умолчанию для первых четырёх используются Ctrl+Alt+1…4; прежние настройки сохраняются. Слоты и ручное применение работают и при включённых автопрофилях. Если вручную изменён дисплей активного профиля, ручной режим сохраняется, пока выбран тот же профиль; при смене активного профиля применяется его режим. После закрытия всех подходящих окон, отключения автопрофилей или выхода восстанавливается режим, существовавший до первого автопрофиля. Если профиль не активен, ручной режим станет исходным для следующего автопрофиля. Режим применяется сразу, без подтверждения и автоматического отката. При ошибке применения выполняется попытка восстановления исходного режима. **Несовместимый режим может оставить экран чёрным: заранее подготовьте способ восстановления Windows.** При конфликте с другой программой выводится ошибка регистрации: сочетание сохраняется, но не работает до устранения конфликта. Дубли внутри настроек отклоняются.
+- 
+--### Системный трей
+-+### Автозапуск и системный трей
+-+
+-+При включённом автозапуске Windows запускает приложение с параметром `--start-in-tray`. При обычном запуске без этого параметра открывается окно. После обновления запустите новый EXE вручную один раз: существующая запись автозагрузки для этого же пути будет обновлена; если путь или параметры другие, запись не заменяется автоматически. Если значок трея создать не удалось, окно откроется, чтобы приложение оставалось доступным. При ошибке обновления записи появится сообщение; проверьте автозапуск.
+- 
+- Флажок «Закрывать в трей» определяет, скрывает ли крестик окно или завершает программу; по умолчанию включён. Флажок «Сворачивать в трей» отдельно управляет сворачиванием; по умолчанию выключен. В скрытом или свёрнутом состоянии автопрофили и горячие клавиши продолжают работать. Нажмите значок для открытия окна или выберите в его меню «Выход и восстановление режима». При недоступном трее закрытие завершает программу, а сворачивание остаётся обычным, чтобы окно не исчезло.
+- 
+-diff --git a/src/lib.rs b/src/lib.rs
+-index c34e47b..6cc4f55 100644
+---- a/src/lib.rs
+-+++ b/src/lib.rs
+-@@ -12,6 +12,7 @@ pub mod watcher;
+- 
+- pub mod service;
+- 
+-+pub mod startup_policy;
+- pub mod tray_behavior;
+- 
+- #[cfg(windows)]
+-diff --git a/src/native_ui.rs b/src/native_ui.rs
+-index 7d971de..767d63e 100644
+---- a/src/native_ui.rs
+-+++ b/src/native_ui.rs
+-@@ -2,6 +2,7 @@
+- use autodisplaychanger::config::{self, Config, Hotkey, ManualSlot, SLOT_COUNT};
+- use autodisplaychanger::profiles::{normalized_path, Mode, Rule};
+- use autodisplaychanger::service::{Event, Service};
+-+use autodisplaychanger::startup_policy;
+- use autodisplaychanger::tray_behavior::{self, CloseAction, MinimizeAction};
+- use autodisplaychanger::windows_autostart;
+- use autodisplaychanger::windows_display::{active_displays, supported_modes, ActiveDisplay};
+-@@ -1494,9 +1495,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+-     if unsafe { SetTimer(hwnd, 1, 500, None) } == 0 {
+-         return Err(io::Error::last_os_error().into());
+-     }
+--    // SAFETY: hwnd is valid; the window is shown only after all child controls were constructed.
+--    unsafe {
+--        let _ = ShowWindow(hwnd, SW_SHOW);
+-+    let tray_available = ui.tray.as_ref().is_some_and(|tray| tray.active);
+-+    if !startup_policy::start_hidden(std::env::args_os().skip(1), tray_available) {
+-+        // SAFETY: hwnd is valid and its controls have been constructed.
+-+        unsafe {
+-+            let _ = ShowWindow(hwnd, SW_SHOW);
+-+        }
+-     }
+-     let mut msg = MSG::default();
+-     loop {
+-diff --git a/src/startup_policy.rs b/src/startup_policy.rs
+-new file mode 100644
+-index 0000000..e0257ac
+---- /dev/null
+-+++ b/src/startup_policy.rs
+-@@ -0,0 +1,60 @@
+-+//! Startup command and visibility policy, independent of Windows APIs.
+-+use std::ffi::OsStr;
+-+
+-+pub const START_IN_TRAY: &str = "--start-in-tray";
+-+
+-+pub fn command(path: &str, start_in_tray: bool) -> String {
+-+    if start_in_tray {
+-+        format!("\"{path}\" {START_IN_TRAY}")
+-+    } else {
+-+        format!("\"{path}\"")
+-+    }
+-+}
+-+
+-+pub fn is_owned(value: &str, path: &str) -> bool {
+-+    value.eq_ignore_ascii_case(&command(path, false))
+-+        || value.eq_ignore_ascii_case(&command(path, true))
+-+}
+-+
+-+pub fn start_hidden<I, S>(args: I, tray_available: bool) -> bool
+-+where
+-+    I: IntoIterator<Item = S>,
+-+    S: AsRef<OsStr>,
+-+{
+-+    tray_available
+-+        && args
+-+            .into_iter()
+-+            .any(|arg| arg.as_ref() == OsStr::new(START_IN_TRAY))
+-+}
+-+
+-+#[cfg(test)]
+-+mod tests {
+-+    use super::*;
+-+
+-+    #[test]
+-+    fn only_explicit_autostart_flag_hides_with_a_tray() {
+-+        assert!(!start_hidden(["app.exe"], true));
+-+        assert!(!start_hidden(["app.exe", START_IN_TRAY], false));
+-+        assert!(start_hidden(["app.exe", START_IN_TRAY], true));
+-+        assert!(!start_hidden(["app.exe", "--other"], true));
+-+    }
+-+
+-+    #[test]
+-+    fn legacy_and_new_entries_belong_to_same_executable_only() {
+-+        let path = r"C:\My Apps\AutoDisplayChanger.exe";
+-+        assert_eq!(
+-+            command(path, true),
+-+            r#""C:\My Apps\AutoDisplayChanger.exe" --start-in-tray"#
+-+        );
+-+        assert!(is_owned(&command(path, false), path));
+-+        assert!(is_owned(&command(path, true), path));
+-+        assert!(!is_owned(
+-+            &command(r"C:\Other\AutoDisplayChanger.exe", true),
+-+            path
+-+        ));
+-+        assert!(!is_owned(
+-+            &format!("{} --other", command(path, false)),
+-+            path
+-+        ));
+-+    }
+-+}
+-diff --git a/src/windows_autostart.rs b/src/windows_autostart.rs
+-index 7885bc0..8ab631a 100644
+---- a/src/windows_autostart.rs
+-+++ b/src/windows_autostart.rs
+-@@ -1,4 +1,5 @@
+- //! Per-user logon startup via HKCU Run. No elevation and no shell interpolation.
+-+use crate::startup_policy;
+- use std::io;
+- use windows::core::w;
+- use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+-@@ -38,7 +39,7 @@ fn key(write: bool) -> io::Result<Key> {
+-     }
+-     Ok(Key(handle))
+- }
+--fn command() -> io::Result<String> {
+-+fn executable_path() -> io::Result<String> {
+-     let exe = std::env::current_exe()?;
+-     let path = exe
+-         .to_str()
+-@@ -46,7 +47,7 @@ fn command() -> io::Result<String> {
+-     if path.contains('"') {
+-         return Err(io::Error::other("Недопустимый путь программы"));
+-     }
+--    Ok(format!("\"{path}\""))
+-+    Ok(path.to_owned())
+- }
+- fn read(key: &Key) -> io::Result<Option<String>> {
+-     let mut bytes = 0u32;
+-@@ -93,33 +94,48 @@ fn read(key: &Key) -> io::Result<Option<String>> {
+-     ))
+- }
+- pub fn enabled() -> io::Result<bool> {
+--    let expected = command()?;
+--    Ok(read(&key(false)?)?.is_some_and(|v| v.eq_ignore_ascii_case(&expected)))
+-+    let path = executable_path()?;
+-+    let existing = read(&key(false)?)?;
+-+    if let Some(value) = existing {
+-+        if startup_policy::is_owned(&value, &path) {
+-+            // Upgrade the old no-argument entry only for this exact executable.
+-+            if value.eq_ignore_ascii_case(&startup_policy::command(&path, false)) {
+-+                set_enabled(true)?;
+-+            }
+-+            return Ok(true);
+-+        }
+-+    }
+-+    Ok(false)
+- }
+- pub fn set_enabled(enabled: bool) -> io::Result<()> {
+-     let key = key(true)?;
+--    let expected = command()?;
+-+    let path = executable_path()?;
+-+    let expected = startup_policy::command(&path, true);
+-     if let Some(existing) = read(&key)? {
+--        if !existing.eq_ignore_ascii_case(&expected) {
+--            return Err(io::Error::other("Запись AutoDisplayChanger указывает на другой путь. Проверьте её в реестре; автоматическая замена запрещена."));
+-+        if !startup_policy::is_owned(&existing, &path) {
+-+            return Err(io::Error::other("Запись AutoDisplayChanger указывает на другой путь или содержит неизвестные параметры. Проверьте её в реестре; автоматическая замена запрещена."));
+-         }
+--        if enabled {
+-+        if !enabled {
+-+            // SAFETY: the key and value name are valid; ownership was checked above.
+-+            let status = unsafe { RegDeleteValueW(key.0, w!("AutoDisplayChanger")) };
+-+            if status != ERROR_SUCCESS {
+-+                return Err(io::Error::from_raw_os_error(status.0 as i32));
+-+            }
+-             return Ok(());
+-         }
+--        // SAFETY: the key and value name are valid; ownership was checked above.
+--        let status = unsafe { RegDeleteValueW(key.0, w!("AutoDisplayChanger")) };
+--        if status != ERROR_SUCCESS {
+--            return Err(io::Error::from_raw_os_error(status.0 as i32));
+--        }
+--    } else if enabled {
+--        let utf16: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
+--        let bytes: Vec<u8> = utf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+--        // SAFETY: data is NUL-terminated UTF-16 and the key is open for writing.
+--        let status =
+--            unsafe { RegSetValueExW(key.0, w!("AutoDisplayChanger"), 0, REG_SZ, Some(&bytes)) };
+--        if status != ERROR_SUCCESS {
+--            return Err(io::Error::from_raw_os_error(status.0 as i32));
+-+        if existing.eq_ignore_ascii_case(&expected) {
+-+            return Ok(());
+-         }
+-+    } else if !enabled {
+-+        return Ok(());
+-+    }
+-+    let utf16: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
+-+    let bytes: Vec<u8> = utf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+-+    // SAFETY: data is NUL-terminated UTF-16 and the key is open for writing.
+-+    let status =
+-+        unsafe { RegSetValueExW(key.0, w!("AutoDisplayChanger"), 0, REG_SZ, Some(&bytes)) };
+-+    if status != ERROR_SUCCESS {
+-+        return Err(io::Error::from_raw_os_error(status.0 as i32));
+-     }
+-     Ok(())
+- }
+diff --git a/AutoDisplayChanger-0.1.4.patch b/AutoDisplayChanger-0.1.4.patch
+deleted file mode 100644
+index 10b3528..0000000
+--- a/AutoDisplayChanger-0.1.4.patch
++++ /dev/null
+@@ -1,182 +0,0 @@
+-diff --git a/Cargo.lock b/Cargo.lock
+-index 2e983f7..433f18a 100644
+---- a/Cargo.lock
+-+++ b/Cargo.lock
+-@@ -4,7 +4,7 @@ version = 4
+- 
+- [[package]]
+- name = "autodisplaychanger"
+--version = "0.1.3"
+-+version = "0.1.4"
+- dependencies = [
+-  "directories",
+-  "serde",
+-diff --git a/Cargo.toml b/Cargo.toml
+-index 752d644..3aa2271 100644
+---- a/Cargo.toml
+-+++ b/Cargo.toml
+-@@ -1,6 +1,6 @@
+- [package]
+- name = "autodisplaychanger"
+--version = "0.1.3"
+-+version = "0.1.4"
+- edition = "2021"
+- description = "AutoDisplayChanger, an experimental Windows display profile utility"
+- license = "GPL-3.0-only"
+-diff --git a/MANUAL-TEST-RU.md b/MANUAL-TEST-RU.md
+-index 557d710..bc17ba7 100644
+---- a/MANUAL-TEST-RU.md
+-+++ b/MANUAL-TEST-RU.md
+-@@ -86,3 +86,8 @@
+- - Введите 1, 5 и 20 в поле времени, выйдите из поля, вызовите панели и проверьте время и сохранение после перезапуска. Проверьте пустое значение и 0/21: ошибка и восстановление прежнего значения.
+- - Назначьте другую комбинацию кнопкой «Сведения: …», проверьте вызов при фокусе в другом приложении, сохранение после перезапуска, Esc и Backspace. Проверьте конфликт со слотом и с другим приложением.
+- - Сравните панели с оригиналом и проверьте несколько мониторов, разные DPI, отрицательные координаты и повторный вызов. Должны отображаться только монитор, разрешение и частота; проверьте видимость на светлом и тёмном фоне.
+-+
+-+## Восстановление режима, отсутствующего в текущем списке DXGI (0.1.4)
+-+
+-+- Запишите исходные разрешение и точную частоту. При включённом возврате по потере фокуса запустите программу с другим профилем, переключитесь на окно без профиля и убедитесь, что исходный режим восстановился. Вернитесь в программу и повторите несколько раз; отдельно проверьте отключение автопрофилей и выход.
+-+- Если исходный режим при активном профиле отсутствует в текущем списке DXGI, проверьте, что восстановление больше не отклоняется только из-за этого. Windows может отклонить режим при проверке или не применить его точно: тогда запишите ошибку и восстановите режим средствами Windows. Не меняйте конфигурацию мониторов во время эксперимента без резервного способа восстановления.
+-diff --git a/README.md b/README.md
+-index 74e2d33..654e092 100644
+---- a/README.md
+-+++ b/README.md
+-@@ -4,7 +4,7 @@
+- 
+- ![Иконка AutoDisplayChanger](assets/icon-source.png)
+- 
+--> **Версия 0.1.3.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
+-+> **Версия 0.1.4.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
+- 
+- AutoDisplayChanger — самостоятельная нативная Windows-программа для выбора разрешения и частоты монитора и автоматического переключения профилей для приложений. Rust-код текущей версии полностью написан с использованием большой языковой модели (LLM); иконка создана с помощью генеративного ИИ. Результаты требуют проверки человеком, особенно работа с дисплеями и системными правами.
+- 
+-@@ -101,3 +101,5 @@ cargo build --release
+- Флажок «Возвращать режим при потере фокуса» по умолчанию выключен. При включении учитывается только профиль активного окна: при переходе в другую программу восстанавливается режим, существовавший до автопрофиля; при возврате фокуса профиль применяется снова. При переходе к другой программе с профилем применяется её режим, сохраняя исходное состояние для последующего возврата. Переключение использует debounce; при невозможности определить активное окно восстановление откладывается. Ручное переключение остаётся доступным.
+- 
+- При неполном определении процессов восстановление откладывается, чтобы неизвестное окно не считалось закрытым. В режиме возврата по фокусу проверяется возможность определить именно активное окно.
+-+
+-+При возврате ранее считанного режима приложение не требует его наличия в текущем списке DXGI, но по-прежнему проверяет конфигурацию через Windows и результат применения. Восстановление зависит от драйвера и оборудования; если Windows отклонит режим, ошибка остаётся видимой и программа повторяет попытку. Исправление требует проверки на Windows.
+-diff --git a/src/profiles.rs b/src/profiles.rs
+-index 7b6d8fc..1f363c5 100644
+---- a/src/profiles.rs
+-+++ b/src/profiles.rs
+-@@ -140,6 +140,10 @@ pub trait DisplayBackend {
+-     type Error: fmt::Display;
+-     fn current_mode(&mut self, display_id: &str) -> Result<Mode, Self::Error>;
+-     fn apply_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error>;
+-+    /// Restore a previously observed mode; backends may validate it differently from a new selection.
+-+    fn restore_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error> {
+-+        self.apply_mode(display_id, mode)
+-+    }
+- }
+- 
+- #[derive(Debug)]
+-@@ -241,7 +245,7 @@ impl<B: DisplayBackend> Engine<B> {
+-             let current = self.read(&display)?;
+-             if !current.equivalent(&original) {
+-                 self.backend
+--                    .apply_mode(&display, &original)
+-+                    .restore_mode(&display, &original)
+-                     .map_err(TransitionError::Backend)?;
+-             }
+-             self.originals.remove(index);
+-@@ -415,6 +419,57 @@ mod tests {
+-         Ok(())
+-     }
+-     #[test]
+-+    fn restoration_uses_saved_mode_path_and_retains_baseline_on_failure() {
+-+        struct Backend {
+-+            mode: Mode,
+-+            original: Mode,
+-+            fail_restore: bool,
+-+            restore_calls: usize,
+-+        }
+-+        impl DisplayBackend for Backend {
+-+            type Error = &'static str;
+-+            fn current_mode(&mut self, _: &str) -> Result<Mode, Self::Error> {
+-+                Ok(self.mode.clone())
+-+            }
+-+            fn apply_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+-+                if mode == &self.original {
+-+                    return Err("not in current mode list");
+-+                }
+-+                self.mode = mode.clone();
+-+                Ok(())
+-+            }
+-+            fn restore_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+-+                self.restore_calls += 1;
+-+                if self.fail_restore {
+-+                    return Err("validation failed");
+-+                }
+-+                self.mode = mode.clone();
+-+                Ok(())
+-+            }
+-+        }
+-+        let original = mode(1920, 1080, 59940, 1000);
+-+        let target = mode(1280, 720, 60, 1);
+-+        let rule = rule(r"C:\game.exe", "1", target);
+-+        let mut engine = Engine::new(
+-+            Backend {
+-+                mode: original.clone(),
+-+                original: original.clone(),
+-+                fail_restore: false,
+-+                restore_calls: 0,
+-+            },
+-+            Duration::ZERO,
+-+        );
+-+        assert!(engine.observe(Some(&rule), Instant::now()).is_ok());
+-+        engine.backend_mut().fail_restore = true;
+-+        assert!(engine.restore_all().is_err());
+-+        assert_eq!(engine.pending_restores(), 1);
+-+        engine.backend_mut().fail_restore = false;
+-+        assert!(engine.restore_all().is_ok());
+-+        assert_eq!(engine.pending_restores(), 0);
+-+        assert_eq!(engine.backend().mode, original);
+-+        assert_eq!(engine.backend().restore_calls, 2);
+-+    }
+-+    #[test]
+-     fn no_flicker_and_temporary_window_debounce() -> Result<(), TransitionError<&'static str>> {
+-         let old = mode(1920, 1080, 60, 1);
+-         let equal = mode(1920, 1080, 60000, 1000);
+-diff --git a/src/watcher.rs b/src/watcher.rs
+-index c4bced2..6c29e2b 100644
+---- a/src/watcher.rs
+-+++ b/src/watcher.rs
+-@@ -136,7 +136,7 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
+-         let backend = self.engine.backend_mut();
+-         let original = backend.current_mode(display).map_err(|e| e.to_string())?;
+-         if let Err(error) = backend.apply_mode(display, mode) {
+--            return match backend.apply_mode(display, &original) {
+-+            return match backend.restore_mode(display, &original) {
+-                 Ok(()) => Err(format!("Не удалось применить режим: {error}; выполнена попытка восстановления")),
+-                 Err(restore) => Err(format!("Не удалось применить режим: {error}; восстановление тоже не удалось: {restore}")),
+-             };
+-diff --git a/src/windows_display.rs b/src/windows_display.rs
+-index 283c1b3..76be3bc 100644
+---- a/src/windows_display.rs
+-+++ b/src/windows_display.rs
+-@@ -289,6 +289,16 @@ impl DisplayBackend for WindowsDisplayBackend {
+-         Ok(read_display(&paths[index], &modes)?.current_mode)
+-     }
+-     fn apply_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
+-+        self.apply_checked(id, mode, true)
+-+    }
+-+    fn restore_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
+-+        self.apply_checked(id, mode, false)
+-+    }
+-+}
+-+impl WindowsDisplayBackend {
+-+    // Previously observed modes can be absent from DXGI's current list. Still require Windows
+-+    // CCD validation and exact post-apply verification; do not broaden user-selected modes.
+-+    fn apply_checked(&mut self, id: &str, mode: &Mode, require_dxgi: bool) -> io::Result<()> {
+-         if !mode.valid() {
+-             return Err(io::Error::new(
+-                 io::ErrorKind::InvalidInput,
+-@@ -298,7 +308,7 @@ impl DisplayBackend for WindowsDisplayBackend {
+-         if self.current_mode(id)?.equivalent(mode) {
+-             return Ok(());
+-         }
+--        if !supported_modes(id)?.iter().any(|m| m.equivalent(mode)) {
+-+        if require_dxgi && !supported_modes(id)?.iter().any(|m| m.equivalent(mode)) {
+-             return Err(io::Error::new(
+-                 io::ErrorKind::InvalidInput,
+-                 "Mode not currently reported by DXGI",
+diff --git a/Cargo.lock b/Cargo.lock
+index 433f18a..69181b9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4,7 +4,7 @@ version = 4
+ 
+ [[package]]
+ name = "autodisplaychanger"
+-version = "0.1.4"
++version = "0.1.5"
+ dependencies = [
+  "directories",
+  "serde",
+diff --git a/Cargo.toml b/Cargo.toml
+index 3aa2271..868779a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "autodisplaychanger"
+-version = "0.1.4"
++version = "0.1.5"
+ edition = "2021"
+ description = "AutoDisplayChanger, an experimental Windows display profile utility"
+ license = "GPL-3.0-only"
+diff --git a/MANUAL-TEST-RU.md b/MANUAL-TEST-RU.md
+index bc17ba7..213a4e6 100644
+--- a/MANUAL-TEST-RU.md
++++ b/MANUAL-TEST-RU.md
+@@ -69,7 +69,7 @@
+ - Установите 1, 5 и 20 секунд, проверьте фактическое время показа, повторный вызов до истечения таймера и сохранение настройки после перезапуска.
+ - Измените длительность во время показа: текущий показ должен завершаться по первоначальному таймеру, следующий — по новому. Старые файлы настроек без параметра должны давать 5 секунд.
+ 
+-- Проверьте автопрофиль с полным путём EXE при наличии окон системных или защищённых процессов: известное окно должно активировать профиль, а при неизвестных окнах и отсутствии совпадения восстановление может быть отложено с сообщением об ошибке. Закройте целевое окно и проверьте восстановление после полного опроса.
++- Проверьте автопрофиль с полным путём EXE при наличии окон системных или защищённых процессов: известное окно должно активировать профиль, а при неизвестных окнах и отсутствии совпадения восстановление может быть отложено без всплывающего сообщения. Закройте целевое окно и проверьте восстановление после полного опроса.
+ 
+ ### Произвольные сочетания (проверить на Windows)
+ - Загрузите старые настройки и убедитесь, что прежние сочетания 12 слотов сохранились.
+@@ -91,3 +91,8 @@
+ 
+ - Запишите исходные разрешение и точную частоту. При включённом возврате по потере фокуса запустите программу с другим профилем, переключитесь на окно без профиля и убедитесь, что исходный режим восстановился. Вернитесь в программу и повторите несколько раз; отдельно проверьте отключение автопрофилей и выход.
+ - Если исходный режим при активном профиле отсутствует в текущем списке DXGI, проверьте, что восстановление больше не отклоняется только из-за этого. Windows может отклонить режим при проверке или не применить его точно: тогда запишите ошибку и восстановите режим средствами Windows. Не меняйте конфигурацию мониторов во время эксперимента без резервного способа восстановления.
++
++## Неизвестные окна (0.1.5)
++
++- При включённом возврате по фокусу переключайтесь между приложением с профилем, обычными окнами, окнами с повышенными правами и системными окнами. Убедитесь, что частичные данные не вызывают повторяющихся диалогов; при неопределённом активном окне текущий режим сохраняется до надёжного опроса. Затем проверьте возврат исходного режима при известном окне без профиля.
++- При выключенном возврате по фокусу повторите с несколькими окнами; неизвестное окно не должно считаться закрытым. Проверьте обычные ошибки чтения/применения режима: они по-прежнему должны сообщаться.
+diff --git a/README.md b/README.md
+index 654e092..7067939 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@
+ 
+ ![Иконка AutoDisplayChanger](assets/icon-source.png)
+ 
+-> **Версия 0.1.4.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
++> **Версия 0.1.5.** Нативное приложение для Windows 10/11 x64; основные сценарии ручного переключения и автопрофилей проверены пользователем. Новые настройки фокуса и автозапуска требуют отдельной проверки на Windows.
+ 
+ AutoDisplayChanger — самостоятельная нативная Windows-программа для выбора разрешения и частоты монитора и автоматического переключения профилей для приложений. Rust-код текущей версии полностью написан с использованием большой языковой модели (LLM); иконка создана с помощью генеративного ИИ. Результаты требуют проверки человеком, особенно работа с дисплеями и системными правами.
+ 
+@@ -100,6 +100,6 @@ cargo build --release
+ 
+ Флажок «Возвращать режим при потере фокуса» по умолчанию выключен. При включении учитывается только профиль активного окна: при переходе в другую программу восстанавливается режим, существовавший до автопрофиля; при возврате фокуса профиль применяется снова. При переходе к другой программе с профилем применяется её режим, сохраняя исходное состояние для последующего возврата. Переключение использует debounce; при невозможности определить активное окно восстановление откладывается. Ручное переключение остаётся доступным.
+ 
+-При неполном определении процессов восстановление откладывается, чтобы неизвестное окно не считалось закрытым. В режиме возврата по фокусу проверяется возможность определить именно активное окно.
++При неполном определении процессов восстановление откладывается, чтобы неизвестное окно не считалось закрытым. В режиме возврата по фокусу проверяется возможность определить именно активное окно. Такое ожидание не вызывает всплывающих сообщений; если состояние не удаётся определить длительное время, автоматическое восстановление может задержаться до следующего успешного опроса. Реальные ошибки опроса и изменения режима по-прежнему показываются.
+ 
+ При возврате ранее считанного режима приложение не требует его наличия в текущем списке DXGI, но по-прежнему проверяет конфигурацию через Windows и результат применения. Восстановление зависит от драйвера и оборудования; если Windows отклонит режим, ошибка остаётся видимой и программа повторяет попытку. Исправление требует проверки на Windows.
+diff --git a/src/watcher.rs b/src/watcher.rs
+index 6c29e2b..8b11f04 100644
+--- a/src/watcher.rs
++++ b/src/watcher.rs
+@@ -23,7 +23,6 @@ pub enum WatchError<D, W> {
+     Display(TransitionError<D>),
+     Windows(W),
+     InvalidRules(&'static str),
+-    IncompleteWindows,
+ }
+ impl<D: fmt::Display, W: fmt::Display> fmt::Display for WatchError<D, W> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+@@ -31,10 +30,6 @@ impl<D: fmt::Display, W: fmt::Display> fmt::Display for WatchError<D, W> {
+             Self::Display(e) => write!(f, "{e}"),
+             Self::Windows(e) => write!(f, "window enumeration failed: {e}"),
+             Self::InvalidRules(e) => write!(f, "invalid profiles: {e}"),
+-            Self::IncompleteWindows => write!(
+-                f,
+-                "Не удалось определить процессы некоторых окон; исходный режим сохранён"
+-            ),
+         }
+     }
+ }
+@@ -84,7 +79,14 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
+             self.manual_override = None;
+             return Ok(());
+         }
+-        let snapshot = self.windows.windows().map_err(WatchError::Windows)?;
++        let snapshot = match self.windows.windows() {
++            Ok(snapshot) => snapshot,
++            Err(error) => {
++                // An unknown interval must not count towards the stability debounce.
++                self.engine.cancel_pending();
++                return Err(WatchError::Windows(error));
++            }
++        };
+         let active = self.engine.active().map(|r| r.executable.as_str());
+         let focused: Vec<_> = snapshot
+             .windows
+@@ -104,8 +106,10 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
+             snapshot.complete
+         };
+         if rule.is_none() && !complete {
+-            // An unknown visible process could be tracked; never treat this as all windows closed.
+-            return Err(WatchError::IncompleteWindows);
++            // Transient unknown processes are common. Keep the current mode and baseline,
++            // restart debounce, and wait for a conclusive snapshot instead of a modal error.
++            self.engine.cancel_pending();
++            return Ok(());
+         }
+         if rule.is_some() && rule == self.manual_override.as_ref() {
+             // Keep the manual choice while the same profile remains selected, but forget
+@@ -289,7 +293,7 @@ mod tests {
+         assert!(watcher.update_rules(true, vec![rule]).is_ok());
+         watcher.set_restore_on_focus_loss(true);
+         assert!(watcher.tick(Instant::now()).is_ok());
+-        assert!(watcher.tick(Instant::now()).is_err());
++        assert!(watcher.tick(Instant::now()).is_ok());
+         assert_eq!(watcher.engine().backend().mode, mode(1280));
+     }
+     #[test]
+@@ -522,12 +526,79 @@ mod tests {
+         assert!(watcher.update_rules(true, vec![rule]).is_ok());
+         assert!(watcher.tick(Instant::now()).is_ok());
+         assert_eq!(watcher.engine().backend().mode, desired);
+-        assert!(watcher.tick(Instant::now()).is_err());
++        assert!(watcher.tick(Instant::now()).is_ok());
+         assert_eq!(watcher.engine().backend().mode, desired);
+         assert!(watcher.tick(Instant::now()).is_ok());
+         assert_eq!(watcher.engine().backend().mode, original);
+     }
+     #[test]
++    fn incomplete_snapshot_restarts_restoration_debounce() {
++        struct Snapshots(VecDeque<WindowSnapshot>);
++        impl WindowSource for Snapshots {
++            type Error = &'static str;
++            fn windows(&mut self) -> Result<WindowSnapshot, Self::Error> {
++                self.0.pop_front().ok_or("missing snapshot")
++            }
++        }
++        let tracked = Window {
++            executable: Executable::Path(r"C:\app.exe".into()),
++            foreground: true,
++        };
++        let known = || WindowSnapshot {
++            windows: vec![],
++            complete: true,
++            foreground_complete: true,
++        };
++        let unknown = WindowSnapshot {
++            windows: vec![],
++            complete: false,
++            foreground_complete: false,
++        };
++        let mut watcher = Watcher::new(
++            Display {
++                mode: mode(1920),
++                changes: 0,
++            },
++            Snapshots(VecDeque::from([
++                WindowSnapshot {
++                    windows: vec![tracked.clone()],
++                    complete: true,
++                    foreground_complete: true,
++                },
++                WindowSnapshot {
++                    windows: vec![tracked],
++                    complete: true,
++                    foreground_complete: true,
++                },
++                known(),
++                unknown,
++                known(),
++                known(),
++            ])),
++            Duration::from_secs(1),
++        );
++        let rule = Rule {
++            executable: r"C:\app.exe".into(),
++            display_id: "screen".into(),
++            mode: mode(1280),
++            enabled: true,
++        };
++        watcher
++            .update_rules(true, vec![rule])
++            .unwrap_or_else(|e| panic!("{e}"));
++        watcher.set_restore_on_focus_loss(true);
++        let t = Instant::now();
++        assert!(watcher.tick(t).is_ok());
++        assert!(watcher.tick(t + Duration::from_secs(1)).is_ok());
++        assert_eq!(watcher.engine().backend().mode, mode(1280));
++        assert!(watcher.tick(t + Duration::from_secs(2)).is_ok());
++        assert!(watcher.tick(t + Duration::from_secs(3)).is_ok());
++        assert!(watcher.tick(t + Duration::from_secs(4)).is_ok());
++        assert_eq!(watcher.engine().backend().mode, mode(1280));
++        assert!(watcher.tick(t + Duration::from_secs(5)).is_ok());
++        assert_eq!(watcher.engine().backend().mode, mode(1920));
++    }
++    #[test]
+     fn removing_last_enabled_rule_restores_without_window_enumeration() {
+         let window = Window {
+             executable: Executable::Path(r"C:\app.exe".into()),
+diff --git a/src/windows_watcher.rs b/src/windows_watcher.rs
+index 4ac942c..33c7d80 100644
+--- a/src/windows_watcher.rs
++++ b/src/windows_watcher.rs
+@@ -109,7 +109,14 @@ unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
+             inventory.foreground_incomplete = true;
+         }
+     }
+-    if !visible || minimized || pid == 0 || pid == inventory.self_pid {
++    if !visible || minimized {
++        return BOOL(1);
++    }
++    if pid == 0 {
++        inventory.incomplete = true;
++        return BOOL(1);
++    }
++    if pid == inventory.self_pid {
+         return BOOL(1);
+     }
+     let executable = match image_path(pid) {

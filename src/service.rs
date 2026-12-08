@@ -60,6 +60,7 @@ impl Service {
         let worker = thread::Builder::new()
             .name("autodisplaychanger-watcher".into())
             .spawn(move || {
+                // One worker owns the watcher, so UI requests and display restoration never race.
                 let mut watcher = Watcher::new(backend, windows, debounce);
                 let mut last_error: Option<String> = None;
                 let mut next_poll = Instant::now();

@@ -1,3 +1,4 @@
+use crate::localization::Language;
 use crate::profiles::{validate_rules, Mode, Rule};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
@@ -117,6 +118,9 @@ pub struct ManualSlot {
 pub struct Config {
     pub schema_version: u32,
     pub enabled: bool,
+    // Older settings omit this field; serde then selects Auto without changing profiles.
+    #[serde(default)]
+    pub language: Language,
     #[serde(default)]
     pub restore_on_focus_loss: bool,
     #[serde(default = "default_restore_on_minimize")]
@@ -140,6 +144,7 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION,
             enabled: false,
+            language: Language::Auto,
             restore_on_focus_loss: false,
             restore_on_minimize: true,
             close_to_tray: true,
@@ -250,6 +255,7 @@ mod tests {
         assert_eq!(config.slots, empty_slots());
         assert!(config.close_to_tray);
         assert!(!config.minimize_to_tray);
+        assert_eq!(config.language, Language::Auto);
         assert!(!config.restore_on_focus_loss);
         assert!(config.restore_on_minimize);
         assert_eq!(config.overlay_seconds, 5);
@@ -384,6 +390,7 @@ mod tests {
         let config = Config {
             schema_version: 1,
             enabled: true,
+            language: Language::Fr,
             restore_on_focus_loss: true,
             restore_on_minimize: false,
             close_to_tray: false,

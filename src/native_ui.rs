@@ -1,5 +1,6 @@
 //! Win32 GUI boundary. All calls into Win32 are confined to this module.
 use autodisplaychanger::config::{self, Config, Hotkey, ManualSlot, SLOT_COUNT};
+use autodisplaychanger::localization::{self, text as tr, Language};
 use autodisplaychanger::profiles::{normalized_path, Mode, Rule};
 use autodisplaychanger::service::{Event, Service};
 use autodisplaychanger::startup_policy;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetStockObject,
     GetTextExtentPoint32W, ReleaseDC, SelectObject, SetWindowRgn, COLOR_WINDOW, DEFAULT_GUI_FONT,
@@ -57,6 +59,7 @@ const ID_RESTORE_MINIMIZED: u16 = 119;
 const ID_SLOT_BASE: u16 = 120;
 const ID_KEY_BASE: u16 = 130;
 const ID_SLOT_PAGE: u16 = 140;
+const ID_LANGUAGE: u16 = 141;
 const PAGE_SIZE: usize = 4;
 const HOTKEY_BASE: i32 = 200;
 const HOTKEY_INFO: i32 = 300;
@@ -182,7 +185,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn message(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let text = wide(text);
+    let text = wide(&tr(text));
     // SAFETY: UTF-16 buffers are NUL-terminated and live throughout the synchronous call.
     unsafe { MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("AutoDisplayChanger"), flags) }
 }
@@ -194,7 +197,7 @@ fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, WPARAM(wp), LPARAM(lp)).0 }
 }
 fn add_text(hwnd: HWND, msg: u32, value: &str) -> io::Result<()> {
-    let text = wide(value);
+    let text = wide(&tr(value));
     let result = send(hwnd, msg, 0, text.as_ptr() as isize);
     if result < 0 {
         return Err(io::Error::other(
@@ -215,7 +218,7 @@ fn control(
     style: WINDOW_STYLE,
     rect: (i32, i32, i32, i32),
 ) -> windows::core::Result<HWND> {
-    let text = wide(text);
+    let text = wide(&tr(text));
     // SAFETY: class is a known built-in class, text is NUL-terminated, and parent/instance remain live.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -266,7 +269,8 @@ fn choose_files(owner: HWND) -> io::Result<Vec<PathBuf>> {
             Ok(vec![])
         } else {
             Err(io::Error::other(format!(
-                "Диалог выбора файлов: {:?}",
+                "{}: {:?}",
+                tr("Диалог выбора файлов"),
                 code
             )))
         };
@@ -349,18 +353,24 @@ fn tray_menu(hwnd: HWND, enabled: bool) -> io::Result<Option<Action>> {
     let result = (|| -> io::Result<Option<Action>> {
         // SAFETY: menu is valid; static text is null terminated; menu item IDs are local.
         unsafe {
-            AppendMenuW(menu, MF_STRING, 1, w!("Открыть AutoDisplayChanger"))
-                .map_err(io::Error::other)?;
-            let label = if enabled {
-                w!("Отключить автопрофили и восстановить режим")
-            } else {
-                w!("Включить автопрофили")
-            };
-            AppendMenuW(menu, MF_STRING, 3, label).map_err(io::Error::other)?;
-            AppendMenuW(menu, MF_STRING, 4, w!("Показать сведения о дисплеях"))
-                .map_err(io::Error::other)?;
-            AppendMenuW(menu, MF_STRING, 2, w!("Выход и восстановление режима"))
-                .map_err(io::Error::other)?;
+            // The UTF-16 label lives through each synchronous AppendMenuW call.
+            for (id, source) in [
+                (1, "Открыть AutoDisplayChanger"),
+                (
+                    3,
+                    if enabled {
+                        "Отключить автопрофили и восстановить режим"
+                    } else {
+                        "Включить автопрофили"
+                    },
+                ),
+                (4, "Показать сведения о дисплеях"),
+                (2, "Выход и восстановление режима"),
+            ] {
+                let label = wide(&tr(source));
+                AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr()))
+                    .map_err(io::Error::other)?;
+            }
             let mut point = POINT::default();
             GetCursorPos(&mut point).map_err(io::Error::other)?;
             let _ = SetForegroundWindow(hwnd);
@@ -499,17 +509,19 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
             return Err(io::Error::last_os_error());
         }
         INFO_FONTS.with(|fonts| fonts.borrow_mut().push(font));
+        let monitor = tr("Монитор");
         let title = match (display.display_number, display.friendly_name.trim()) {
-            (Some(number), "") => format!("Монитор {number}"),
-            (Some(number), name) => format!("Монитор {number}: {name}"),
-            (None, "") => "Монитор".to_owned(),
-            (None, name) => format!("Монитор: {name}"),
+            (Some(number), "") => format!("{monitor} {number}"),
+            (Some(number), name) => format!("{monitor} {number}: {name}"),
+            (None, "") => monitor,
+            (None, name) => format!("{monitor}: {name}"),
         };
         let rows = [
             title,
-            format!("Разрешение: {} × {}", mode.width, mode.height),
+            format!("{}: {} × {}", tr("Разрешение"), mode.width, mode.height),
             format!(
-                "Частота: {:.2} Гц",
+                "{}: {:.2} Hz",
+                tr("Частота"),
                 f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
             ),
         ];
@@ -666,7 +678,7 @@ impl Drop for Hotkeys {
 
 fn hotkey_label(key: Option<Hotkey>) -> String {
     let Some(key) = key else {
-        return "Назначить сочетание".into();
+        return tr("Назначить сочетание");
     };
     let mut parts = Vec::new();
     for (flag, label) in [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")] {
@@ -751,8 +763,8 @@ fn display_label(display: &ActiveDisplay) -> String {
     if name.is_empty() {
         display
             .display_number
-            .map(|n| format!("Монитор {n}"))
-            .unwrap_or_else(|| "Монитор".to_owned())
+            .map(|n| format!("{} {n}", tr("Монитор")))
+            .unwrap_or_else(|| tr("Монитор"))
     } else {
         name.to_owned()
     }
@@ -761,6 +773,7 @@ fn display_label(display: &ActiveDisplay) -> String {
 struct Ui {
     hwnd: HWND,
     status: HWND,
+    language_control: HWND,
     global: HWND,
     startup: HWND,
     focus_restore: HWND,
@@ -791,7 +804,11 @@ struct Ui {
 }
 impl Ui {
     fn error(&self, e: impl std::fmt::Display) {
-        let text = format!("Ошибка: {e}");
+        let text = format!(
+            "{}: {}",
+            tr("Ошибка"),
+            localization::diagnostic(&e.to_string())
+        );
         eprintln!("AutoDisplayChanger: {text}");
         let text = wide(&text);
         // SAFETY: status belongs to this window and text is NUL-terminated for this call.
@@ -888,7 +905,7 @@ impl Ui {
                     .iter()
                     .find(|d| d.id.eq_ignore_ascii_case(&r.display_id))
                     .map(display_label)
-                    .unwrap_or_else(|| "Дисплей недоступен".to_owned())
+                    .unwrap_or_else(|| tr("Дисплей недоступен"))
             );
             add_text(self.list, LB_ADDSTRING, &text)?;
             lines.push(text);
@@ -951,11 +968,11 @@ impl Ui {
     }
     fn refresh_slots(&mut self) {
         let info_label = if self.capture == Some(SLOT_COUNT) {
-            "Нажмите клавиши…".to_owned()
+            tr("Нажмите клавиши…")
         } else {
             hotkey_label(self.config.info_hotkey)
         };
-        let text = wide(&format!("Сведения: {info_label}"));
+        let text = wide(&format!("{}: {info_label}", tr("Сведения")));
         // SAFETY: the live button consumes the NUL-terminated text synchronously.
         unsafe {
             let _ = SetWindowTextW(self.info_key_button, PCWSTR(text.as_ptr()));
@@ -970,7 +987,7 @@ impl Ui {
                     slot.mode.height,
                     f64::from(slot.mode.refresh_num) / f64::from(slot.mode.refresh_den)
                 ),
-                None => format!("{}: пусто", index + 1),
+                None => format!("{}: {}", index + 1, tr("пусто")),
             };
             let text = wide(&label);
             // SAFETY: the live button consumes the NUL-terminated text synchronously.
@@ -978,7 +995,7 @@ impl Ui {
                 let _ = SetWindowTextW(*button, PCWSTR(text.as_ptr()));
             }
             let label = if self.capture == Some(index) {
-                "Нажмите клавиши…".to_owned()
+                tr("Нажмите клавиши…")
             } else {
                 hotkey_label(self.config.hotkeys[index])
             };
@@ -996,7 +1013,11 @@ impl Ui {
         }
         let failed = self.hotkeys.sync(&self.config.slots, &self.config.hotkeys);
         if !failed.is_empty() {
-            self.error(format!("Не удалось зарегистрировать сочетания для слотов {failed:?}: они могут быть заняты другой программой."));
+            self.error(format!(
+                "{} {failed:?}: {}.",
+                tr("Не удалось зарегистрировать сочетания для слотов"),
+                tr("они могут быть заняты другой программой")
+            ));
         }
     }
     fn begin_capture(&mut self, index: usize) {
@@ -1099,6 +1120,34 @@ impl Ui {
             self.begin_capture(SLOT_COUNT);
             return Ok(());
         }
+        // Language is persisted immediately, but active widgets change only after a restart.
+        // This avoids rebuilding window handles while a profile or hotkey capture is active.
+        if id == ID_LANGUAGE && event as u32 == CBN_SELCHANGE {
+            let index = send(self.language_control, CB_GETCURSEL, 0, 0);
+            if let Some(&language) = usize::try_from(index)
+                .ok()
+                .and_then(|i| Language::OPTIONS.get(i))
+            {
+                if language != self.config.language {
+                    let previous = self.config.clone();
+                    self.config.language = language;
+                    self.commit(previous);
+                    if self.config.language == language {
+                        let _ = message(
+                            self.hwnd,
+                            "Перезапустите программу для применения языка.",
+                            MB_OK,
+                        );
+                    } else if let Some(i) = Language::OPTIONS
+                        .iter()
+                        .position(|v| *v == self.config.language)
+                    {
+                        send(self.language_control, CB_SETCURSEL, i, 0);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if id == ID_SLOT_PAGE && event as u32 == CBN_SELCHANGE {
             let page = send(self.slot_page_control, CB_GETCURSEL, 0, 0);
             if !(0..3).contains(&page) {
@@ -1165,7 +1214,7 @@ impl Ui {
                 if skipped > 0 {
                     let _ = message(
                         self.hwnd,
-                        &format!("Пропущено дубликатов: {skipped}"),
+                        &format!("{}: {skipped}", tr("Пропущено дубликатов")),
                         MB_OK,
                     );
                 }
@@ -1236,7 +1285,11 @@ impl Ui {
                 }
             }
             ID_ABOUT => {
-                let _ = message(self.hwnd, "AutoDisplayChanger — неофициальная модифицированная версия Display Hot Keys; это не оригинальное программное обеспечение. Автор изменений krysnik-ai не является оригинальным автором Display Hot Keys.\n\nИзменено krysnik-ai: 4 декабря 2026 года. Код создан с использованием LLM.\n\nОригинальный разработчик Display Hot Keys: Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nРаспространяется по GPL версии 3 и дополнительным условиям; см. LICENSE.txt и ADDITIONAL_TERMS.txt. Без каких-либо гарантий.", MB_OK);
+                if localization::active() == Language::Ru {
+                    let _ = message(self.hwnd, "AutoDisplayChanger — неофициальная модифицированная версия Display Hot Keys; это не оригинальное программное обеспечение. Автор изменений krysnik-ai не является оригинальным автором Display Hot Keys.\n\nИзменено krysnik-ai: 4 декабря 2026 года. Код создан с использованием LLM.\n\nОригинальный разработчик Display Hot Keys: Jonathan R. Miller.\nCopyright © 2024-2026 Jonathan R. Miller.\nhttps://github.com/jon-mil-92/DisplayHotKeys\n\nModified versions are not endorsed by Jonathan R. Miller, who is not responsible or liable for them.\n\nРаспространяется по GPL версии 3 и дополнительным условиям; см. LICENSE.txt и ADDITIONAL_TERMS.txt. Без каких-либо гарантий.", MB_OK);
+                } else {
+                    let _ = message(self.hwnd, &tr("ABOUT"), MB_OK);
+                }
                 return Ok(());
             }
             ID_REFRESH => return self.update_displays(),
@@ -1318,6 +1371,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path = config::default_path()?;
     // Never replace a corrupt settings file with defaults.
     let saved = config::load(&path)?;
+    // Query the user's Windows UI language; explicit preferences override it on every launch.
+    // SAFETY: this Win32 call has no pointers, side effects, or lifetime requirements.
+    let system_language = Language::from_windows_langid(unsafe { GetUserDefaultUILanguage() });
+    localization::set_active(saved.language.resolve(system_language));
     // SAFETY: None retrieves this process's module handle; it remains valid for the process lifetime.
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
     // SAFETY: IDC_ARROW refers to a shared system cursor, with no ownership transferred.
@@ -1347,7 +1404,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             scaled(900),
-            scaled(760),
+            scaled(795),
             None,
             None,
             instance,
@@ -1595,7 +1652,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "О программе",
         ID_ABOUT,
         WS_TABSTOP,
-        (582, 420, 266, 27),
+        (600, 664, 248, 27),
     )?;
 
     let slot_page_control = control(
@@ -1653,6 +1710,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(0),
         (28, 611, 816, 22),
     )?;
+    control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Язык",
+        0,
+        WINDOW_STYLE(0),
+        (582, 424, 65, 22),
+    )?;
+    let language_control = control(
+        hwnd,
+        instance,
+        w!("COMBOBOX"),
+        "",
+        ID_LANGUAGE,
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+        (648, 420, 200, 190),
+    )?;
+    for label in [
+        "Автоматически (язык системы)",
+        "Русский",
+        "English",
+        "简体中文",
+        "Italiano",
+        "Français",
+    ] {
+        add_text(language_control, CB_ADDSTRING, label)?;
+    }
+    let language_index = Language::OPTIONS
+        .iter()
+        .position(|value| *value == saved.language)
+        .unwrap_or(0);
+    send(language_control, CB_SETCURSEL, language_index, 0);
     let status = control(
         hwnd,
         instance,
@@ -1660,7 +1750,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Состояние: готово",
         0,
         WINDOW_STYLE(0),
-        (15, 661, 850, 48),
+        (15, 702, 850, 40),
     )?;
     let startup_state = windows_autostart::enabled();
     let startup_enabled = startup_state.as_ref().copied().unwrap_or(false);
@@ -1668,6 +1758,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ui = Ui {
         hwnd,
         status,
+        language_control,
         global,
         startup,
         focus_restore,
@@ -1698,7 +1789,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     ui.refresh_checkboxes();
     if let Err(error) = startup_state {
-        ui.error(format!("Не удалось прочитать автозапуск: {error}"));
+        ui.error(format!(
+            "{}: {}",
+            tr("Не удалось прочитать автозапуск"),
+            localization::diagnostic(&error.to_string())
+        ));
     }
     // SAFETY: the registered system message name is a NUL-terminated static string.
     TASKBAR_CREATED.store(
@@ -1707,7 +1802,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut tray = Tray::new(hwnd, icon);
     if let Err(error) = tray.add() {
-        ui.error(format!("{error}. Будет выполнена повторная попытка."));
+        ui.error(format!(
+            "{}. {}",
+            localization::diagnostic(&error.to_string()),
+            tr("Будет выполнена повторная попытка.")
+        ));
     }
     ui.tray = Some(tray);
     ui.refresh_list()?;
@@ -1837,7 +1936,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(Action::Close | Action::Exit) => {
                     if let Err(error) = ui.service.shutdown() {
-                        let text = format!("Не удалось восстановить исходный режим: {error}\nВыйти всё равно? Повторите попытку, выбрав Нет.");
+                        let text = format!(
+                            "{}: {error}\n{}",
+                            tr("Не удалось восстановить исходный режим"),
+                            tr("Выйти всё равно? Повторите попытку, выбрав Нет.")
+                        );
                         if message(hwnd, &text, MB_YESNO | MB_ICONERROR) != IDYES {
                             continue;
                         }
