@@ -48,8 +48,10 @@ jobs:
         with:
           prerelease: true
           body: |
-            Native Windows display profile utility. See README.md for limitations,
-            attribution, license, and Windows verification notes.
+            Native Windows display profile utility. Windows 10/11 x64: install the
+            Microsoft Visual C++ Redistributable x64 if required:
+            https://aka.ms/vc14/vc_redist.x64.exe
+            See README.md for setup, limitations, attribution, license, and Windows verification notes.
           files: |
             release/AutoDisplayChanger.exe
             release/SHA256SUMS.txt
