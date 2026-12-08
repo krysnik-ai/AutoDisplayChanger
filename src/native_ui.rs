@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateRoundRectRgn, DeleteObject, GetStockObject, SetWindowRgn, COLOR_WINDOW,
-    DEFAULT_GUI_FONT, HBRUSH, HFONT,
+    CreateFontW, CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetStockObject, ReleaseDC,
+    SetWindowRgn, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HFONT, LOGPIXELSX,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -29,7 +29,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -78,6 +79,8 @@ enum Action {
     CancelCapture,
 }
 thread_local! {
+    static UI_DPI: Cell<i32> = const { Cell::new(96) };
+    static UI_FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
     static ACTIONS: RefCell<VecDeque<Action>> = const { RefCell::new(VecDeque::new()) };
     static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static HOTKEYS_BLOCKED: Cell<bool> = const { Cell::new(false) };
@@ -199,6 +202,9 @@ fn add_text(hwnd: HWND, msg: u32, value: &str) -> io::Result<()> {
     }
     Ok(())
 }
+fn scaled(value: i32) -> i32 {
+    UI_DPI.with(|dpi| (value * dpi.get() + 48) / 96)
+}
 fn control(
     parent: HWND,
     instance: HINSTANCE,
@@ -216,10 +222,10 @@ fn control(
             class,
             PCWSTR(text.as_ptr()),
             WS_CHILD | WS_VISIBLE | style,
-            rect.0,
-            rect.1,
-            rect.2,
-            rect.3,
+            scaled(rect.0),
+            scaled(rect.1),
+            scaled(rect.2),
+            scaled(rect.3),
             parent,
             HMENU(id as usize as *mut c_void),
             instance,
@@ -227,8 +233,14 @@ fn control(
         )?
     };
     // SAFETY: DEFAULT_GUI_FONT is a shared stock font; WM_SETFONT does not transfer ownership.
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-    send(hwnd, WM_SETFONT, font.0 as usize, 1);
+    let font = UI_FONT.with(|font| font.get());
+    // SAFETY: the custom font remains live while the controls exist; fallback is a shared stock font.
+    let font_handle = if font.is_invalid() {
+        unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0
+    } else {
+        font.0
+    };
+    send(hwnd, WM_SETFONT, font_handle as usize, 1);
     Ok(hwnd)
 }
 fn choose_files(owner: HWND) -> io::Result<Vec<PathBuf>> {
@@ -280,7 +292,7 @@ struct Tray {
     active: bool,
 }
 impl Tray {
-    fn new(hwnd: HWND, icon: HICON) -> io::Result<Self> {
+    fn new(hwnd: HWND, icon: HICON) -> Self {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -297,16 +309,16 @@ impl Tray {
         {
             *dst = src;
         }
-        let mut tray = Self {
+        Self {
             data,
             active: false,
-        };
-        tray.add()?;
-        Ok(tray)
+        }
     }
     fn add(&mut self) -> io::Result<()> {
         // SAFETY: data is fully initialized and the window and shared icon are valid.
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) }.as_bool() {
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) }.as_bool()
+            || unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) }.as_bool()
+        {
             self.active = true;
             Ok(())
         } else {
@@ -423,8 +435,8 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
                 WS_POPUP,
                 display.desktop_x.saturating_add(16),
                 display.desktop_y.saturating_add(16),
-                390,
-                140,
+                scaled(390),
+                scaled(140),
                 None,
                 None,
                 instance,
@@ -440,7 +452,8 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
         };
         INFO_WINDOWS.with(|windows| windows.borrow_mut().push(window));
         // SAFETY: the region is owned by us until SetWindowRgn succeeds; Windows owns it afterwards.
-        let region = unsafe { CreateRoundRectRgn(0, 0, 391, 141, 22, 22) };
+        let region =
+            unsafe { CreateRoundRectRgn(0, 0, scaled(391), scaled(141), scaled(22), scaled(22)) };
         if region.is_invalid() {
             close_info_windows(owner);
             return Err(io::Error::last_os_error());
@@ -462,8 +475,24 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
             return Err(io::Error::other(error));
         }
         // SAFETY: parameters describe a standard Segoe UI font; the returned handle is owned.
-        let font =
-            unsafe { CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")) };
+        let font = unsafe {
+            CreateFontW(
+                -scaled(20),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe UI"),
+            )
+        };
         if font.is_invalid() {
             close_info_windows(owner);
             return Err(io::Error::last_os_error());
@@ -666,8 +695,21 @@ fn hotkey_label(key: Option<Hotkey>) -> String {
     parts.join("+")
 }
 
+fn display_label(display: &ActiveDisplay) -> String {
+    let name = display.friendly_name.trim();
+    if name.is_empty() {
+        display
+            .display_number
+            .map(|n| format!("Монитор {n}"))
+            .unwrap_or_else(|| "Монитор".to_owned())
+    } else {
+        name.to_owned()
+    }
+}
+
 struct Ui {
     hwnd: HWND,
+    status: HWND,
     global: HWND,
     startup: HWND,
     focus_restore: HWND,
@@ -698,7 +740,13 @@ struct Ui {
 }
 impl Ui {
     fn error(&self, e: impl std::fmt::Display) {
-        let _ = message(self.hwnd, &e.to_string(), MB_OK | MB_ICONERROR);
+        let text = format!("Ошибка: {e}");
+        eprintln!("AutoDisplayChanger: {text}");
+        let text = wide(&text);
+        // SAFETY: status belongs to this window and text is NUL-terminated for this call.
+        unsafe {
+            let _ = SetWindowTextW(self.status, PCWSTR(text.as_ptr()));
+        }
     }
     fn persist(&mut self) -> io::Result<()> {
         // Persist before dispatch: a failed write leaves the running service and file unchanged.
@@ -719,17 +767,14 @@ impl Ui {
         let displays = active_displays()?;
         send(self.displays, CB_RESETCONTENT, 0, 0);
         for display in &displays {
-            add_text(
-                self.displays,
-                CB_ADDSTRING,
-                &format!("{}  [{}]", display.friendly_name, display.id),
-            )?;
+            add_text(self.displays, CB_ADDSTRING, &display_label(display))?;
         }
         self.available_displays = displays;
         if !self.available_displays.is_empty() {
             send(self.displays, CB_SETCURSEL, 0, 0);
         }
-        self.update_modes()
+        self.update_modes()?;
+        self.refresh_list()
     }
     fn update_modes(&mut self) -> io::Result<()> {
         send(self.modes, CB_RESETCONTENT, 0, 0);
@@ -789,7 +834,11 @@ impl Ui {
                     r.mode.width,
                     r.mode.height,
                     f64::from(r.mode.refresh_num) / f64::from(r.mode.refresh_den),
-                    r.display_id
+                    self.available_displays
+                        .iter()
+                        .find(|d| d.id.eq_ignore_ascii_case(&r.display_id))
+                        .map(display_label)
+                        .unwrap_or_else(|| "Дисплей недоступен".to_owned())
                 ),
             )?;
         }
@@ -1145,6 +1194,11 @@ impl Ui {
         Ok(())
     }
     fn timer(&mut self) {
+        if let Some(tray) = self.tray.as_mut() {
+            if !tray.active {
+                let _ = tray.add();
+            }
+        }
         let mut replies = std::mem::take(&mut self.pending);
         for reply in replies.drain(..) {
             match reply.try_recv() {
@@ -1166,6 +1220,47 @@ impl Ui {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // System DPI awareness keeps text and layout sharp at the primary display scale.
+    // SAFETY: called before creating any windows; Windows may reject it if already configured.
+    unsafe {
+        let _ = SetProcessDPIAware();
+    }
+    // SAFETY: a screen DC is released immediately; fallback uses the standard 96 DPI.
+    let dpi = unsafe {
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            96
+        } else {
+            let value = GetDeviceCaps(dc, LOGPIXELSX);
+            let _ = ReleaseDC(None, dc);
+            if value > 0 {
+                value
+            } else {
+                96
+            }
+        }
+    };
+    UI_DPI.with(|value| value.set(dpi));
+    // SAFETY: the created Segoe UI font is owned until the window loop has completed.
+    let font = unsafe {
+        CreateFontW(
+            -scaled(15),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Segoe UI"),
+        )
+    };
+    UI_FONT.with(|value| value.set(font));
     let path = config::default_path()?;
     // Never replace a corrupt settings file with defaults.
     let saved = config::load(&path)?;
@@ -1197,8 +1292,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            900,
-            720,
+            scaled(900),
+            scaled(760),
             None,
             None,
             instance,
@@ -1504,11 +1599,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WINDOW_STYLE(0),
         (28, 611, 816, 22),
     )?;
+    let status = control(
+        hwnd,
+        instance,
+        w!("STATIC"),
+        "Состояние: готово",
+        0,
+        WINDOW_STYLE(0),
+        (15, 661, 850, 48),
+    )?;
     let startup_state = windows_autostart::enabled();
     let startup_enabled = startup_state.as_ref().copied().unwrap_or(false);
     let service = Service::start_windows(Duration::from_millis(350), Duration::from_millis(250))?;
     let mut ui = Ui {
         hwnd,
+        status,
         global,
         startup,
         focus_restore,
@@ -1546,10 +1651,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         Ordering::Relaxed,
     );
-    match Tray::new(hwnd, icon) {
-        Ok(tray) => ui.tray = Some(tray),
-        Err(error) => ui.error(format!("{error}. Закрытие окна завершит программу.")),
+    let mut tray = Tray::new(hwnd, icon);
+    if let Err(error) = tray.add() {
+        ui.error(format!("{error}. Будет выполнена повторная попытка."));
     }
+    ui.tray = Some(tray);
     ui.refresh_list()?;
     ui.refresh_slots();
     if let Err(error) = ui.update_displays() {
@@ -1698,5 +1804,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    UI_FONT.with(|value| {
+        let font = value.replace(HFONT(std::ptr::null_mut()));
+        if !font.is_invalid() {
+            // SAFETY: the main message loop has exited and controls are destroyed.
+            unsafe {
+                let _ = DeleteObject(font);
+            }
+        }
+    });
     Ok(())
 }
