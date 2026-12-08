@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetStockObject, ReleaseDC,
-    SetWindowRgn, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HFONT, LOGPIXELSX,
+    CreateFontW, CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetStockObject,
+    GetTextExtentPoint32W, ReleaseDC, SelectObject, SetWindowRgn, COLOR_WINDOW, DEFAULT_GUI_FONT,
+    HBRUSH, HFONT, HGDIOBJ, LOGPIXELSX,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -695,6 +696,56 @@ fn hotkey_label(key: Option<Hotkey>) -> String {
     parts.join("+")
 }
 
+/// Compute the longest rendered row using the list's actual font; no owned GDI objects are kept.
+fn list_text_extent(list: HWND, lines: &[String]) -> i32 {
+    if lines.is_empty() {
+        return 0;
+    }
+    // The fallback is deliberately generous, so a failed measurement cannot hide the row's end.
+    let fallback = lines
+        .iter()
+        .map(|s| s.encode_utf16().count())
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(scaled(24).max(1) as usize)
+        .min(i32::MAX as usize) as i32;
+    // SAFETY: list is live. GetDC is paired with ReleaseDC, and the borrowed font is restored.
+    unsafe {
+        let dc = GetDC(list);
+        if dc.is_invalid() {
+            return fallback;
+        }
+        let font = HGDIOBJ(send(list, WM_GETFONT, 0, 0) as *mut c_void);
+        let previous = if font.is_invalid() {
+            HGDIOBJ::default()
+        } else {
+            SelectObject(dc, font)
+        };
+        let mut maximum = 0i32;
+        let mut measured = !previous.is_invalid();
+        if measured {
+            for line in lines {
+                let utf16: Vec<u16> = line.encode_utf16().collect();
+                let mut size = SIZE::default();
+                if utf16.len() > i32::MAX as usize
+                    || !GetTextExtentPoint32W(dc, &utf16, &mut size).as_bool()
+                {
+                    measured = false;
+                    break;
+                }
+                maximum = maximum.max(size.cx);
+            }
+            let _ = SelectObject(dc, previous);
+        }
+        let _ = ReleaseDC(list, dc);
+        if measured {
+            maximum.saturating_add(scaled(20))
+        } else {
+            fallback
+        }
+    }
+}
+
 fn display_label(display: &ActiveDisplay) -> String {
     let name = display.friendly_name.trim();
     if name.is_empty() {
@@ -823,25 +874,28 @@ impl Ui {
     }
     fn refresh_list(&self) -> io::Result<()> {
         send(self.list, LB_RESETCONTENT, 0, 0);
+        send(self.list, LB_SETHORIZONTALEXTENT, 0, 0);
+        let mut lines = Vec::with_capacity(self.config.rules.len());
         for r in &self.config.rules {
-            add_text(
-                self.list,
-                LB_ADDSTRING,
-                &format!(
-                    "{}  {}  —  {}×{}  {:.2} Hz  [{}]",
-                    if r.enabled { "[✓]" } else { "[ ]" },
-                    r.executable,
-                    r.mode.width,
-                    r.mode.height,
-                    f64::from(r.mode.refresh_num) / f64::from(r.mode.refresh_den),
-                    self.available_displays
-                        .iter()
-                        .find(|d| d.id.eq_ignore_ascii_case(&r.display_id))
-                        .map(display_label)
-                        .unwrap_or_else(|| "Дисплей недоступен".to_owned())
-                ),
-            )?;
+            let text = format!(
+                "{}  {}  —  {}×{}  {:.2} Hz  [{}]",
+                if r.enabled { "[✓]" } else { "[ ]" },
+                r.executable,
+                r.mode.width,
+                r.mode.height,
+                f64::from(r.mode.refresh_num) / f64::from(r.mode.refresh_den),
+                self.available_displays
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(&r.display_id))
+                    .map(display_label)
+                    .unwrap_or_else(|| "Дисплей недоступен".to_owned())
+            );
+            add_text(self.list, LB_ADDSTRING, &text)?;
+            lines.push(text);
         }
+        // The horizontal scrollbar needs the width of the longest row, in pixels.
+        let extent = list_text_extent(self.list, &lines);
+        send(self.list, LB_SETHORIZONTALEXTENT, extent as usize, 0);
         Ok(())
     }
     fn selected_indices(&self) -> io::Result<Vec<usize>> {
