@@ -16,6 +16,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Require tag to match package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag must match Cargo.toml version v$version" }
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -46,12 +52,16 @@ jobs:
           path: release
       - uses: softprops/action-gh-release@v2
         with:
-          prerelease: true
+          prerelease: false
           body: |
-            Native Windows display profile utility. Windows 10/11 x64: install the
+            AutoDisplayChanger changes display resolution and refresh rate, including automatically
+            for configured applications. This release is **unsigned**; SignPath has not yet
+            accepted or signed this project. See README.md for usage, risks, privacy and removal.
+
+            Windows 10/11 x64: install the
             Microsoft Visual C++ Redistributable x64 if required:
             https://aka.ms/vc14/vc_redist.x64.exe
-            See README.md for setup, limitations, attribution, license, and Windows verification notes.
+            See README.md for setup, limitations, attribution and license.
           files: |
             release/AutoDisplayChanger.exe
             release/SHA256SUMS.txt

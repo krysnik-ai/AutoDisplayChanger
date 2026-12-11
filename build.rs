@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         winresource::WindowsResource::new()
             .set_icon("assets/autodisplaychanger.ico")
             .set("ProductName", "AutoDisplayChanger")
+            .set("ProductVersion", env!("CARGO_PKG_VERSION"))
             .set("FileDescription", "AutoDisplayChanger")
             .set("OriginalFilename", "AutoDisplayChanger.exe")
             .set(
