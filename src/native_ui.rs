@@ -446,8 +446,8 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
                 WS_POPUP,
                 display.desktop_x.saturating_add(16),
                 display.desktop_y.saturating_add(16),
-                scaled(390),
-                scaled(140),
+                scaled(440),
+                scaled(150),
                 None,
                 None,
                 instance,
@@ -464,7 +464,7 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
         INFO_WINDOWS.with(|windows| windows.borrow_mut().push(window));
         // SAFETY: the region is owned by us until SetWindowRgn succeeds; Windows owns it afterwards.
         let region =
-            unsafe { CreateRoundRectRgn(0, 0, scaled(391), scaled(141), scaled(22), scaled(22)) };
+            unsafe { CreateRoundRectRgn(0, 0, scaled(441), scaled(151), scaled(22), scaled(22)) };
         if region.is_invalid() {
             close_info_windows(owner);
             return Err(io::Error::last_os_error());
@@ -516,14 +516,26 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
             (None, "") => monitor,
             (None, name) => format!("{monitor}: {name}"),
         };
+        let signal = match &display.signal_mode {
+            Some(signal) => format!(
+                "{}: {} × {} · {:.2} Hz",
+                tr("Сигнал"),
+                signal.width,
+                signal.height,
+                f64::from(signal.refresh_num) / f64::from(signal.refresh_den)
+            ),
+            None => format!("{}: {}", tr("Сигнал"), tr("недоступен")),
+        };
         let rows = [
             title,
-            format!("{}: {} × {}", tr("Разрешение"), mode.width, mode.height),
             format!(
-                "{}: {:.2} Hz",
-                tr("Частота"),
+                "{}: {} × {} · {:.2} Hz",
+                tr("Рабочий стол"),
+                mode.width,
+                mode.height,
                 f64::from(mode.refresh_num) / f64::from(mode.refresh_den)
             ),
+            signal,
         ];
         let contents = (|| -> windows::core::Result<()> {
             for (row, text) in rows.iter().enumerate() {
@@ -534,7 +546,7 @@ fn show_info_windows(owner: HWND, instance: HINSTANCE, seconds: u8) -> io::Resul
                     text,
                     0,
                     WINDOW_STYLE(0),
-                    (18, 18 + row as i32 * 35, 354, 29),
+                    (18, 18 + row as i32 * 35, 404, 29),
                 )?;
                 // SAFETY: font remains owned by INFO_FONTS until all popup children are destroyed.
                 send(child, WM_SETFONT, font.0 as usize, 1);

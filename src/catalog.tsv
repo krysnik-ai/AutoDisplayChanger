@@ -85,3 +85,6 @@ ABOUT	AutoDisplayChanger is an unofficial modified version of Display Hot Keys; 
 Режим не найден в списке DXGI	Mode not currently reported by DXGI	DXGI 当前未列出该模式	Modalità non presente nell’elenco DXGI	Mode non présent dans la liste DXGI
 Дисплей больше не подключён	Display is no longer connected	显示器已断开连接	Lo schermo non è più collegato	L’écran n’est plus connecté
 Не удалось проверить окна	Window enumeration failed	无法枚举窗口	Enumerazione finestre non riuscita	Échec de l’énumération des fenêtres
+Рабочий стол	Desktop	桌面	Desktop	Bureau
+Сигнал	Signal	信号	Segnale	Signal
+недоступен	unavailable	不可用	non disponibile	indisponible

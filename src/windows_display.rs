@@ -1,7 +1,9 @@
 //! Windows CCD display backend. Experimental until verified on real hardware.
-use crate::profiles::{DisplayBackend, Mode};
+use crate::profiles::{DisplayBackend, DisplayBaseline, Mode};
 use std::io;
 use std::mem::size_of;
+use std::sync::Arc;
+use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -13,13 +15,18 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, SDC_APPLY, SDC_SAVE_TO_DATABASE,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_DESC, DXGI_MODE_SCANLINE_ORDER_LOWER_FIELD_FIRST,
     DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput, DXGI_ENUM_MODES_SCALING, DXGI_ERROR_NOT_FOUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, CDS_UPDATEREGISTRY, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFLAGS, DM_DISPLAYFREQUENCY, DM_INTERLACED, DM_PELSHEIGHT,
+    DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +37,8 @@ pub struct ActiveDisplay {
     /// GDI DISPLAY number when available (may differ from Windows Settings identification).
     pub display_number: Option<u32>,
     pub current_mode: Mode,
+    /// Physical signal reported by CCD, or None if the target timing is unavailable.
+    pub signal_mode: Option<Mode>,
     pub desktop_x: i32,
     pub desktop_y: i32,
 }
@@ -118,6 +127,24 @@ fn read_display(
             frequency = unsafe { target.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq };
         }
     }
+    // QDC_ONLY_ACTIVE_PATHS without virtual-mode flags exposes the target mode index.
+    // The target timing describes the physical signal; do not rotate its dimensions to desktop coordinates.
+    // SAFETY: no virtual-mode flag was requested, so the union contains modeInfoIdx.
+    let target_index = unsafe { path.targetInfo.Anonymous.modeInfoIdx } as usize;
+    let signal_mode = modes
+        .get(target_index)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+        .and_then(|target| {
+            // SAFETY: infoType identifies the targetMode union member.
+            let signal = unsafe { target.Anonymous.targetMode.targetVideoSignalInfo };
+            let mode = Mode {
+                width: signal.activeSize.cx,
+                height: signal.activeSize.cy,
+                refresh_num: signal.vSyncFreq.Numerator,
+                refresh_den: signal.vSyncFreq.Denominator,
+            };
+            mode.valid().then_some(mode)
+        });
     let rotated = path.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90
         || path.targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE270;
     let mode = Mode {
@@ -151,6 +178,7 @@ fn read_display(
                 .and_then(|(_, number)| number.parse::<u32>().ok())
         }),
         current_mode: mode,
+        signal_mode,
         desktop_x: source.position.x,
         desktop_y: source.position.y,
     })
@@ -278,6 +306,346 @@ fn collect_modes(output: &IDXGIOutput, rotated: bool) -> io::Result<Vec<Mode>> {
     Ok(modes)
 }
 
+/// Exact CCD information required to restore the previously active output timing.
+#[derive(Clone, Copy)]
+struct WindowsBaseline {
+    source: DISPLAYCONFIG_MODE_INFO,
+    target: DISPLAYCONFIG_MODE_INFO,
+    target_path: windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_TARGET_INFO,
+    source_adapter: windows::Win32::Foundation::LUID,
+    source_id: u32,
+}
+
+fn exact_baseline(id: &str) -> io::Result<(Mode, WindowsBaseline)> {
+    let (paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let index = matched_path(id, &paths, &modes)?;
+    let path = &paths[index];
+    if paths.iter().enumerate().any(|(i, p)| {
+        i != index
+            && p.sourceInfo.id == path.sourceInfo.id
+            && p.sourceInfo.adapterId == path.sourceInfo.adapterId
+    }) {
+        return Err(io::Error::other("Cloned displays are not supported"));
+    }
+    // SAFETY: QDC_ONLY_ACTIVE_PATHS was used without virtual mode flags.
+    let source_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+    // SAFETY: the target union also contains the legacy modeInfoIdx in this query.
+    let target_idx = unsafe { path.targetInfo.Anonymous.modeInfoIdx } as usize;
+    let source = *modes
+        .get(source_idx)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .ok_or_else(|| io::Error::other("Cannot capture source mode"))?;
+    let target = *modes
+        .get(target_idx)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+        .ok_or_else(|| io::Error::other("Cannot capture target signal timing"))?;
+    let mut target_path = path.targetInfo;
+    let (database, _) = query_config(QDC_DATABASE_CURRENT)?;
+    target_path.scaling = database
+        .iter()
+        .find(|p| {
+            p.targetInfo.id == path.targetInfo.id
+                && p.targetInfo.adapterId == path.targetInfo.adapterId
+        })
+        .ok_or_else(|| io::Error::other("Cannot capture persisted display scaling"))?
+        .targetInfo
+        .scaling;
+    Ok((
+        read_display(path, &modes)?.current_mode,
+        WindowsBaseline {
+            source,
+            target,
+            target_path,
+            source_adapter: path.sourceInfo.adapterId,
+            source_id: path.sourceInfo.id,
+        },
+    ))
+}
+
+fn same_target_timing(a: &DISPLAYCONFIG_MODE_INFO, b: &DISPLAYCONFIG_MODE_INFO) -> bool {
+    if a.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+        || b.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+    {
+        return false;
+    }
+    // SAFETY: both infoType values were verified as TARGET.
+    let a = unsafe { a.Anonymous.targetMode.targetVideoSignalInfo };
+    // SAFETY: both infoType values were verified as TARGET.
+    let b = unsafe { b.Anonymous.targetMode.targetVideoSignalInfo };
+    // SAFETY: both fields of this union are u32 representations of the same signal metadata.
+    let a_extra = unsafe { a.Anonymous.videoStandard };
+    // SAFETY: as above, reading the same u32 representation is valid.
+    let b_extra = unsafe { b.Anonymous.videoStandard };
+    a.pixelRate == b.pixelRate
+        && a.hSyncFreq == b.hSyncFreq
+        && a.vSyncFreq == b.vSyncFreq
+        && a.activeSize == b.activeSize
+        && a.totalSize == b.totalSize
+        && a.scanLineOrdering == b.scanLineOrdering
+        && a_extra == b_extra
+}
+
+fn restore_exact_baseline(id: &str, saved: &WindowsBaseline) -> io::Result<()> {
+    let (mut paths, mut modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let index = matched_path(id, &paths, &modes)?;
+    let current = paths[index];
+    if current.sourceInfo.id != saved.source_id
+        || current.sourceInfo.adapterId != saved.source_adapter
+        || current.targetInfo.id != saved.target_path.id
+        || current.targetInfo.adapterId != saved.target_path.adapterId
+    {
+        return Err(io::Error::other(
+            "Display path changed; cannot safely restore signal",
+        ));
+    }
+    if paths.iter().enumerate().any(|(i, p)| {
+        i != index
+            && p.sourceInfo.id == current.sourceInfo.id
+            && p.sourceInfo.adapterId == current.sourceInfo.adapterId
+    }) {
+        return Err(io::Error::other("Cloned displays are not supported"));
+    }
+    // Preserve each display's persisted scaling when supplying the complete path array.
+    let (database, _) = query_config(QDC_DATABASE_CURRENT)?;
+    for path in &mut paths {
+        path.targetInfo.scaling = database
+            .iter()
+            .find(|p| {
+                p.targetInfo.id == path.targetInfo.id
+                    && p.targetInfo.adapterId == path.targetInfo.adapterId
+            })
+            .ok_or_else(|| io::Error::other("Cannot determine persisted display scaling"))?
+            .targetInfo
+            .scaling;
+    }
+    // SAFETY: QDC_ONLY_ACTIVE_PATHS was queried without virtual mode flags.
+    let source_idx = unsafe { current.sourceInfo.Anonymous.modeInfoIdx } as usize;
+    // SAFETY: the target union contains the legacy modeInfoIdx for this query.
+    let target_idx = unsafe { current.targetInfo.Anonymous.modeInfoIdx } as usize;
+    let source = modes
+        .get(source_idx)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .ok_or_else(|| io::Error::other("Missing current source mode"))?;
+    // SAFETY: the type of both records is SOURCE, so sourceMode is the active union member.
+    let old_source = unsafe { saved.source.Anonymous.sourceMode };
+    // SAFETY: source.infoType identifies the sourceMode union member.
+    let existing_source = unsafe { source.Anonymous.sourceMode };
+    if existing_source.width == old_source.width
+        && existing_source.height == old_source.height
+        && existing_source.pixelFormat == old_source.pixelFormat
+        && current.targetInfo.rotation == saved.target_path.rotation
+        && current.targetInfo.refreshRate == saved.target_path.refreshRate
+        && current.targetInfo.scanLineOrdering == saved.target_path.scanLineOrdering
+        && paths[index].targetInfo.scaling == saved.target_path.scaling
+        && modes
+            .get(target_idx)
+            .is_some_and(|target| same_target_timing(target, &saved.target))
+    {
+        return Ok(());
+    }
+    let source = &mut modes[source_idx];
+    // SAFETY: as above, source.infoType identifies the sourceMode union member.
+    let current_source = unsafe { &mut source.Anonymous.sourceMode };
+    // Keep the current desktop position so we do not move unrelated displays.
+    current_source.width = old_source.width;
+    current_source.height = old_source.height;
+    current_source.pixelFormat = old_source.pixelFormat;
+    let target_slot = if modes
+        .get(target_idx)
+        .is_some_and(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+    {
+        target_idx
+    } else {
+        // Avoid duplicate target identities when a target mode exists but the path does not reference it.
+        modes
+            .iter()
+            .position(|m| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                    && m.id == saved.target.id
+                    && m.adapterId == saved.target.adapterId
+            })
+            .unwrap_or_else(|| {
+                modes.push(saved.target);
+                modes.len() - 1
+            })
+    };
+    modes[target_slot] = saved.target;
+    let target = &mut paths[index].targetInfo;
+    target.Anonymous.modeInfoIdx =
+        u32::try_from(target_slot).map_err(|_| io::Error::other("Too many display modes"))?;
+    target.rotation = saved.target_path.rotation;
+    target.scaling = saved.target_path.scaling;
+    target.refreshRate = saved.target_path.refreshRate;
+    target.scanLineOrdering = saved.target_path.scanLineOrdering;
+    // SAFETY: both arrays are initialized CCD data; the first call only validates them.
+    let status = unsafe {
+        SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    // SAFETY: the exact configuration was validated above; no ALLOW_CHANGES flag is used.
+    let status = unsafe {
+        SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    let (paths_after, modes_after) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let i = matched_path(id, &paths_after, &modes_after)?;
+    // SAFETY: info types checked during capture; targetMode is valid here.
+    let requested = unsafe { saved.target.Anonymous.targetMode.targetVideoSignalInfo };
+    let actual = read_display(&paths_after[i], &modes_after)?;
+    let expected = Mode {
+        width: requested.activeSize.cx,
+        height: requested.activeSize.cy,
+        refresh_num: requested.vSyncFreq.Numerator,
+        refresh_den: requested.vSyncFreq.Denominator,
+    };
+    // SAFETY: type was checked during capture.
+    let original_source = unsafe { saved.source.Anonymous.sourceMode };
+    let rotate = saved.target_path.rotation == DISPLAYCONFIG_ROTATION_ROTATE90
+        || saved.target_path.rotation == DISPLAYCONFIG_ROTATION_ROTATE270;
+    let expected_width = if rotate {
+        original_source.height
+    } else {
+        original_source.width
+    };
+    let expected_height = if rotate {
+        original_source.width
+    } else {
+        original_source.height
+    };
+    // SAFETY: QDC_ONLY_ACTIVE_PATHS was queried without virtual mode flags.
+    let result_target = unsafe { paths_after[i].targetInfo.Anonymous.modeInfoIdx } as usize;
+    if actual.current_mode.width != expected_width
+        || actual.current_mode.height != expected_height
+        || !actual
+            .signal_mode
+            .as_ref()
+            .is_some_and(|m| m.equivalent(&expected))
+        || !modes_after
+            .get(result_target)
+            .is_some_and(|m| same_target_timing(m, &saved.target))
+    {
+        return Err(io::Error::other(
+            "Windows did not restore the original desktop and signal",
+        ));
+    }
+    Ok(())
+}
+
+/// Compare the desktop and the physical target signal, with the target rotated into
+/// desktop coordinates. Unknown signal timings are never treated as a match.
+fn requested_mode_active(id: &str, desired: &Mode) -> io::Result<bool> {
+    let (paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let index = matched_path(id, &paths, &modes)?;
+    let display = read_display(&paths[index], &modes)?;
+    let rotate = paths[index].targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90
+        || paths[index].targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE270;
+    Ok(display.current_mode.equivalent(desired)
+        && display.signal_mode.as_ref().is_some_and(|signal| {
+            let signal = Mode {
+                width: if rotate { signal.height } else { signal.width },
+                height: if rotate { signal.width } else { signal.height },
+                refresh_num: signal.refresh_num,
+                refresh_den: signal.refresh_den,
+            };
+            signal.equivalent(desired)
+        }))
+}
+
+/// GDI does not expose rational refresh rates. Only try exact integer rates, and only
+/// on a single active display so GDI cannot unexpectedly rearrange other displays.
+fn try_gdi_mode(id: &str, desired: &Mode) -> io::Result<()> {
+    if !desired.valid() || desired.refresh_num % desired.refresh_den != 0 {
+        return Err(io::Error::other(
+            "Exact signal timing unavailable through GDI",
+        ));
+    }
+    let (paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    if paths.len() != 1 {
+        return Err(io::Error::other(
+            "Signal fallback is unavailable with multiple displays",
+        ));
+    }
+    let index = matched_path(id, &paths, &modes)?;
+    let name = gdi_name(&paths[index])?;
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let name = PCWSTR(name.as_ptr());
+    for number in 0..4096u32 {
+        let mut available = DEVMODEW {
+            dmSize: u16::try_from(size_of::<DEVMODEW>())
+                .map_err(|_| io::Error::other("DEVMODE too large"))?,
+            ..Default::default()
+        };
+        // SAFETY: name is a terminated GDI device string; available points to a correctly sized record.
+        if !unsafe {
+            EnumDisplaySettingsW(name, ENUM_DISPLAY_SETTINGS_MODE(number), &mut available)
+        }
+        .as_bool()
+        {
+            break;
+        }
+        // SAFETY: DM_DISPLAYFLAGS identifies dmDisplayFlags as the active DEVMODE union field.
+        let interlaced = (available.dmFields & DM_DISPLAYFLAGS).0 != 0
+            && (unsafe { available.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0) != 0;
+        if available.dmPelsWidth != desired.width
+            || available.dmPelsHeight != desired.height
+            || available.dmDisplayFrequency != desired.refresh_num / desired.refresh_den
+            || interlaced
+        {
+            continue;
+        }
+        let requested = DEVMODEW {
+            dmSize: available.dmSize,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+            dmPelsWidth: available.dmPelsWidth,
+            dmPelsHeight: available.dmPelsHeight,
+            dmDisplayFrequency: available.dmDisplayFrequency,
+            ..Default::default()
+        };
+        // SAFETY: the DEVMODE contains only the explicitly selected enumerated fields. CDS_TEST changes nothing.
+        let tested = unsafe {
+            ChangeDisplaySettingsExW(name, Some(&requested), HWND::default(), CDS_TEST, None)
+        };
+        if tested != DISP_CHANGE_SUCCESSFUL {
+            continue;
+        }
+        // SAFETY: the exact same mode passed CDS_TEST; the stable name and record remain live.
+        let applied = unsafe {
+            ChangeDisplaySettingsExW(
+                name,
+                Some(&requested),
+                HWND::default(),
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if applied != DISP_CHANGE_SUCCESSFUL {
+            return Err(io::Error::other(format!(
+                "Windows GDI rejected display mode ({})",
+                applied.0
+            )));
+        }
+        if requested_mode_active(id, desired)? {
+            return Ok(());
+        }
+        return Err(io::Error::other(
+            "Windows applied a different physical signal",
+        ));
+    }
+    Err(io::Error::other("No matching GDI mode passed validation"))
+}
+
 /// Experimental display backend. Refuses cloned sources, unknown scaling, unsupported modes,
 /// or configurations Windows cannot validate without automatically changing other displays.
 pub struct WindowsDisplayBackend;
@@ -288,8 +656,38 @@ impl DisplayBackend for WindowsDisplayBackend {
         let index = matched_path(id, &paths, &modes)?;
         Ok(read_display(&paths[index], &modes)?.current_mode)
     }
+    fn capture_baseline(&mut self, id: &str) -> io::Result<DisplayBaseline> {
+        let (mode, snapshot) = exact_baseline(id)?;
+        Ok(DisplayBaseline {
+            mode,
+            platform: Some(Arc::new(snapshot)),
+        })
+    }
+    fn restore_baseline(&mut self, id: &str, baseline: &DisplayBaseline) -> io::Result<()> {
+        let snapshot = baseline
+            .platform
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<WindowsBaseline>())
+            .ok_or_else(|| io::Error::other("Missing original Windows signal snapshot"))?;
+        restore_exact_baseline(id, snapshot)
+    }
+    fn needs_apply(&mut self, id: &str, _current: &Mode, desired: &Mode) -> io::Result<bool> {
+        Ok(!requested_mode_active(id, desired)?)
+    }
     fn apply_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
-        self.apply_checked(id, mode, true)
+        if requested_mode_active(id, mode)? {
+            return Ok(());
+        }
+        let (_, before) = exact_baseline(id)?;
+        match self.apply_checked(id, mode, true) {
+            Ok(()) => Ok(()),
+            Err(error) => match restore_exact_baseline(id, &before) {
+                Ok(()) => Err(error),
+                Err(restore) => Err(io::Error::other(format!(
+                    "{error}; signal rollback failed: {restore}"
+                ))),
+            },
+        }
     }
     fn restore_mode(&mut self, id: &str, mode: &Mode) -> io::Result<()> {
         self.apply_checked(id, mode, false)
@@ -306,7 +704,11 @@ impl WindowsDisplayBackend {
             ));
         }
         if self.current_mode(id)?.equivalent(mode) {
-            return Ok(());
+            return if require_dxgi && !requested_mode_active(id, mode)? {
+                try_gdi_mode(id, mode)
+            } else {
+                Ok(())
+            };
         }
         if require_dxgi && !supported_modes(id)?.iter().any(|m| m.equivalent(mode)) {
             return Err(io::Error::new(
@@ -381,6 +783,9 @@ impl WindowsDisplayBackend {
             return Err(io::Error::other(
                 "Windows did not apply the requested mode exactly",
             ));
+        }
+        if require_dxgi && !requested_mode_active(id, mode)? {
+            return try_gdi_mode(id, mode);
         }
         Ok(())
     }

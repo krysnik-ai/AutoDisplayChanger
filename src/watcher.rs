@@ -159,9 +159,11 @@ impl<B: DisplayBackend, W: WindowSource> Watcher<B, W> {
             return Err("Недопустимый дисплей или режим".into());
         }
         let backend = self.engine.backend_mut();
-        let original = backend.current_mode(display).map_err(|e| e.to_string())?;
+        let original = backend
+            .capture_baseline(display)
+            .map_err(|e| e.to_string())?;
         if let Err(error) = backend.apply_mode(display, mode) {
-            return match backend.restore_mode(display, &original) {
+            return match backend.restore_baseline(display, &original) {
                 Ok(()) => Err(format!("Не удалось применить режим: {error}; выполнена попытка восстановления")),
                 Err(restore) => Err(format!("Не удалось применить режим: {error}; восстановление тоже не удалось: {restore}")),
             };

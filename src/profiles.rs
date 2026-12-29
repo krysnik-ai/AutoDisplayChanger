@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Exact refresh rate; unlike a rounded integer, 60000/1001 remains distinct from 60 Hz.
@@ -135,12 +137,57 @@ pub fn select_rule<'a>(
     foreground.or(previous).or(first)
 }
 
+/// Baselines are owned by the engine until restoration succeeds. Platform data is
+/// captured by the backend, and may include timings that cannot be reconstructed from Mode.
+#[derive(Clone)]
+pub struct DisplayBaseline {
+    pub mode: Mode,
+    pub platform: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 /// The platform implementation must verify apply succeeded and return an error otherwise.
 /// If apply fails after changing a display, the engine keeps the baseline and retries restoration.
 pub trait DisplayBackend {
     type Error: fmt::Display;
     fn current_mode(&mut self, display_id: &str) -> Result<Mode, Self::Error>;
     fn apply_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error>;
+    /// A backend may account for state beyond the desktop mode, such as the active signal.
+    fn needs_apply(
+        &mut self,
+        _display_id: &str,
+        current: &Mode,
+        desired: &Mode,
+    ) -> Result<bool, Self::Error> {
+        Ok(!current.equivalent(desired))
+    }
+    /// A backend may need to restore even when the desktop mode itself is unchanged.
+    fn needs_restore(
+        &mut self,
+        _display_id: &str,
+        current: &Mode,
+        original: &Mode,
+    ) -> Result<bool, Self::Error> {
+        Ok(!current.equivalent(original))
+    }
+    /// Capture a baseline before any change; platform-specific state remains opaque to the engine.
+    fn capture_baseline(&mut self, display_id: &str) -> Result<DisplayBaseline, Self::Error> {
+        Ok(DisplayBaseline {
+            mode: self.current_mode(display_id)?,
+            platform: None,
+        })
+    }
+    /// An error must retain the baseline so a later retry is possible.
+    fn restore_baseline(
+        &mut self,
+        display_id: &str,
+        baseline: &DisplayBaseline,
+    ) -> Result<(), Self::Error> {
+        let current = self.current_mode(display_id)?;
+        if self.needs_restore(display_id, &current, &baseline.mode)? {
+            self.restore_mode(display_id, &baseline.mode)?;
+        }
+        Ok(())
+    }
     /// Restore a previously observed mode; backends may validate it differently from a new selection.
     fn restore_mode(&mut self, display_id: &str, mode: &Mode) -> Result<(), Self::Error> {
         self.apply_mode(display_id, mode)
@@ -172,7 +219,10 @@ pub struct Engine<B: DisplayBackend> {
     pending: Option<Rule>,
     pending_since: Option<Instant>,
     active: Option<Rule>,
-    originals: Vec<(String, Mode)>,
+    originals: Vec<(String, DisplayBaseline)>,
+    retry_after: Option<Instant>,
+    next_recheck: Option<Instant>,
+    applied_in_transition: bool,
 }
 
 impl<B: DisplayBackend> Engine<B> {
@@ -184,6 +234,9 @@ impl<B: DisplayBackend> Engine<B> {
             pending_since: None,
             active: None,
             originals: Vec::new(),
+            retry_after: None,
+            next_recheck: None,
+            applied_in_transition: false,
         }
     }
     pub fn active(&self) -> Option<&Rule> {
@@ -220,21 +273,47 @@ impl<B: DisplayBackend> Engine<B> {
         if self.pending_since.is_none() || self.pending.as_ref() != candidate {
             self.pending = candidate.cloned();
             self.pending_since = Some(now);
+            self.retry_after = None;
         }
         if now.duration_since(self.pending_since.unwrap_or(now)) < self.debounce {
             return Ok(());
         }
-        self.transition(candidate)
+        if self.retry_after.is_some_and(|until| now < until) {
+            return Ok(());
+        }
+        // If another component repeatedly changes the signal, avoid an endless
+        // high-frequency switch fight; rule changes and restore remain immediate.
+        if candidate.is_some()
+            && self.active.as_ref() == candidate
+            && self.next_recheck.is_some_and(|until| now < until)
+        {
+            return Ok(());
+        }
+        let result = self.transition(candidate);
+        if result.is_ok() && self.applied_in_transition {
+            self.next_recheck = now.checked_add(Duration::from_secs(10));
+        }
+        // A driver that repeatedly refuses a signal must not cause a mode switch every poll.
+        // Explicit disable, exit, manual application and a different rule are not delayed.
+        self.retry_after = if result.is_err() {
+            now.checked_add(Duration::from_secs(30))
+        } else {
+            None
+        };
+        result
     }
 
     /// Call on disable and normal shutdown. A failure retains the baseline for a later retry.
     pub fn restore_all(&mut self) -> Result<(), TransitionError<B::Error>> {
         self.pending = None;
         self.pending_since = None;
+        self.retry_after = None;
+        self.next_recheck = None;
         self.transition(None)
     }
 
     fn transition(&mut self, candidate: Option<&Rule>) -> Result<(), TransitionError<B::Error>> {
+        self.applied_in_transition = false;
         let keep = candidate.map(|r| r.display_id.as_str());
         let mut index = 0;
         while index < self.originals.len() {
@@ -243,12 +322,9 @@ impl<B: DisplayBackend> Engine<B> {
                 continue;
             }
             let (display, original) = self.originals[index].clone();
-            let current = self.read(&display)?;
-            if !current.equivalent(&original) {
-                self.backend
-                    .restore_mode(&display, &original)
-                    .map_err(TransitionError::Backend)?;
-            }
+            self.backend
+                .restore_baseline(&display, &original)
+                .map_err(TransitionError::Backend)?;
             self.originals.remove(index);
             if self
                 .active
@@ -261,13 +337,24 @@ impl<B: DisplayBackend> Engine<B> {
         if let Some(rule) = candidate {
             let current = self.read(&rule.display_id)?;
             if !self.originals.iter().any(|(id, _)| id == &rule.display_id) {
-                self.originals
-                    .push((rule.display_id.clone(), current.clone()));
+                let baseline = self
+                    .backend
+                    .capture_baseline(&rule.display_id)
+                    .map_err(TransitionError::Backend)?;
+                if !baseline.mode.valid() {
+                    return Err(TransitionError::InvalidMode);
+                }
+                self.originals.push((rule.display_id.clone(), baseline));
             }
-            if !current.equivalent(&rule.mode) {
+            if self
+                .backend
+                .needs_apply(&rule.display_id, &current, &rule.mode)
+                .map_err(TransitionError::Backend)?
+            {
                 self.backend
                     .apply_mode(&rule.display_id, &rule.mode)
                     .map_err(TransitionError::Backend)?;
+                self.applied_in_transition = true;
             }
             self.active = Some(rule.clone());
         } else {
@@ -508,5 +595,221 @@ mod tests {
         assert_eq!(select_rule(&rules, &path, None), Some(&a));
         assert_eq!(normalized_path(r"\\?\C:\A\..\B\game.exe"), r"c:\b\game.exe");
         assert!(!is_absolute_windows_path("game.exe"));
+    }
+}
+
+#[cfg(test)]
+mod backend_extended_state_tests {
+    use super::*;
+    struct Backend {
+        desktop: Mode,
+        signal_differs: bool,
+        restores: usize,
+        applies: usize,
+    }
+    impl DisplayBackend for Backend {
+        type Error = &'static str;
+        fn current_mode(&mut self, _: &str) -> Result<Mode, Self::Error> {
+            Ok(self.desktop.clone())
+        }
+        fn needs_apply(
+            &mut self,
+            _: &str,
+            current: &Mode,
+            desired: &Mode,
+        ) -> Result<bool, Self::Error> {
+            Ok(!current.equivalent(desired) || self.signal_differs)
+        }
+        fn needs_restore(
+            &mut self,
+            _: &str,
+            current: &Mode,
+            original: &Mode,
+        ) -> Result<bool, Self::Error> {
+            Ok(!current.equivalent(original) || self.signal_differs)
+        }
+        fn apply_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+            self.desktop = mode.clone();
+            self.signal_differs = false;
+            self.applies += 1;
+            Ok(())
+        }
+        fn restore_mode(&mut self, _: &str, mode: &Mode) -> Result<(), Self::Error> {
+            self.desktop = mode.clone();
+            self.signal_differs = false;
+            self.restores += 1;
+            Ok(())
+        }
+    }
+    #[test]
+    fn extended_baseline_is_retained_after_a_failed_restore() {
+        struct Extended {
+            mode: Mode,
+            signal: u32,
+            fail: bool,
+        }
+        impl DisplayBackend for Extended {
+            type Error = &'static str;
+            fn current_mode(&mut self, _: &str) -> Result<Mode, Self::Error> {
+                Ok(self.mode.clone())
+            }
+            fn apply_mode(&mut self, _: &str, requested: &Mode) -> Result<(), Self::Error> {
+                self.mode = requested.clone();
+                self.signal = 1080;
+                Ok(())
+            }
+            fn capture_baseline(&mut self, _: &str) -> Result<DisplayBaseline, Self::Error> {
+                Ok(DisplayBaseline {
+                    mode: self.mode.clone(),
+                    platform: Some(Arc::new(self.signal)),
+                })
+            }
+            fn restore_baseline(
+                &mut self,
+                _: &str,
+                baseline: &DisplayBaseline,
+            ) -> Result<(), Self::Error> {
+                if self.fail {
+                    return Err("restore failed");
+                }
+                let signal = baseline
+                    .platform
+                    .as_ref()
+                    .and_then(|p| p.downcast_ref::<u32>())
+                    .ok_or("no signal")?;
+                self.mode = baseline.mode.clone();
+                self.signal = *signal;
+                Ok(())
+            }
+        }
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh_num: 60,
+            refresh_den: 1,
+        };
+        let requested = Mode {
+            width: 1280,
+            height: 720,
+            refresh_num: 60,
+            refresh_den: 1,
+        };
+        let rule = Rule {
+            executable: r"C:\game.exe".into(),
+            display_id: "display".into(),
+            mode: requested,
+            enabled: true,
+        };
+        let mut engine = Engine::new(
+            Extended {
+                mode,
+                signal: 2160,
+                fail: false,
+            },
+            Duration::ZERO,
+        );
+        assert!(engine.observe(Some(&rule), Instant::now()).is_ok());
+        assert_eq!(engine.backend().signal, 1080);
+        engine.backend_mut().fail = true;
+        assert!(engine.restore_all().is_err());
+        assert_eq!(engine.pending_restores(), 1);
+        engine.backend_mut().fail = false;
+        assert!(engine.restore_all().is_ok());
+        assert_eq!(engine.backend().signal, 2160);
+        assert_eq!(engine.pending_restores(), 0);
+    }
+    #[test]
+    fn failed_apply_is_rate_limited_but_exit_is_not_delayed() {
+        struct Reject {
+            mode: Mode,
+            attempts: usize,
+        }
+        impl DisplayBackend for Reject {
+            type Error = &'static str;
+            fn current_mode(&mut self, _: &str) -> Result<Mode, Self::Error> {
+                Ok(self.mode.clone())
+            }
+            fn apply_mode(&mut self, _: &str, _: &Mode) -> Result<(), Self::Error> {
+                self.attempts += 1;
+                Err("driver refused")
+            }
+        }
+        let desktop = Mode {
+            width: 3840,
+            height: 2160,
+            refresh_num: 30,
+            refresh_den: 1,
+        };
+        let target = Mode {
+            width: 1920,
+            height: 1080,
+            refresh_num: 60,
+            refresh_den: 1,
+        };
+        let rule = Rule {
+            executable: r"C:\game.exe".into(),
+            display_id: "display".into(),
+            mode: target,
+            enabled: true,
+        };
+        let mut engine = Engine::new(
+            Reject {
+                mode: desktop,
+                attempts: 0,
+            },
+            Duration::ZERO,
+        );
+        let now = Instant::now();
+        assert!(engine.observe(Some(&rule), now).is_err());
+        assert!(engine
+            .observe(Some(&rule), now + Duration::from_secs(1))
+            .is_ok());
+        assert_eq!(engine.backend().attempts, 1);
+        assert!(engine
+            .observe(Some(&rule), now + Duration::from_secs(30))
+            .is_err());
+        assert_eq!(engine.backend().attempts, 2);
+        assert!(engine.observe(None, now + Duration::from_secs(31)).is_ok());
+        assert_eq!(engine.pending_restores(), 0);
+    }
+    #[test]
+    fn signal_mismatch_is_not_hidden_by_equal_desktop() {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh_num: 60,
+            refresh_den: 1,
+        };
+        let rule = Rule {
+            executable: r"C:\game.exe".into(),
+            display_id: "display".into(),
+            mode: mode.clone(),
+            enabled: true,
+        };
+        let mut engine = Engine::new(
+            Backend {
+                desktop: mode,
+                signal_differs: true,
+                restores: 0,
+                applies: 0,
+            },
+            Duration::ZERO,
+        );
+        let now = Instant::now();
+        assert!(engine.observe(Some(&rule), now).is_ok());
+        assert_eq!(engine.backend().applies, 1);
+        engine.backend_mut().signal_differs = true;
+        assert!(engine
+            .observe(Some(&rule), now + Duration::from_secs(1))
+            .is_ok());
+        assert_eq!(engine.backend().applies, 1);
+        assert!(engine
+            .observe(Some(&rule), now + Duration::from_secs(10))
+            .is_ok());
+        assert_eq!(engine.backend().applies, 2);
+        engine.backend_mut().signal_differs = true;
+        assert!(engine.restore_all().is_ok());
+        assert_eq!(engine.backend().restores, 1);
+        assert_eq!(engine.pending_restores(), 0);
     }
 }
